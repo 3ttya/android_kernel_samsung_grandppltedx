@@ -39,12 +39,14 @@ jobs:
             https://github.com/RodrigoAyuso/android_kernel_samsung_grandppltedx.git \
             kernel-src
 
-      - name: Patch defconfig for SWAP, ZRAM, Magisk/Zygisk/PIF & 64-bit Binder
+      - name: Patch defconfig and MediaTek export typos
         working-directory: kernel-src
         run: |
           if grep -q '^EXPORT_SYMBOL_GPL(page_mapping);' mm/util.c; then
             sed -i '/^EXPORT_SYMBOL_GPL(page_mapping);$/d' mm/util.c
           fi
+          sed -i 's/EXPORT_SYMBOL(mtk_wcn_wmt_wifi_soc_init);/EXPORT_SYMBOL(mtk_wcn_wmt_wifi_init);/' drivers/misc/mediatek/connectivity/common/conn_soc/linux/pub/wmt_chrdev_wifi.c
+          sed -i 's/EXPORT_SYMBOL(mtk_wcn_wmt_wifi_soc_exit);/EXPORT_SYMBOL(mtk_wcn_wmt_wifi_exit);/' drivers/misc/mediatek/connectivity/common/conn_soc/linux/pub/wmt_chrdev_wifi.c
           sed -i '/ANDROID_BINDER_IPC_32BIT/d' arch/arm/configs/mt6737t-grandpplte_defconfig
           bash scripts/config --file arch/arm/configs/mt6737t-grandpplte_defconfig \
             --set-str CROSS_COMPILE "" \
@@ -85,7 +87,12 @@ jobs:
           grep -q "^CONFIG_OVERLAY_FS=y" out/.config
           grep -q "^CONFIG_TMPFS_XATTR=y" out/.config
           grep -q "^CONFIG_KPROBES=y" out/.config
-          make O=out ARCH=arm SUBARCH=arm CROSS_COMPILE="${CROSS_COMPILE}" LOCALVERSION="-j2p-enhanced" HOSTCC="gcc -fcommon" -j"$(nproc)" zImage
+          set -o pipefail
+          make O=out ARCH=arm SUBARCH=arm CROSS_COMPILE="${CROSS_COMPILE}" LOCALVERSION="-j2p-enhanced" HOSTCC="gcc -fcommon" -j"$(nproc)" zImage 2>&1 | tee build.log || {
+            echo "=== LAST ERRORS IN build.log ==="
+            grep -nE "error:|undefined reference|multiple definition|No rule to make target|Stop\." build.log | tail -n 40 || tail -n 60 build.log
+            exit 1
+          }
 
       - name: Upload zImage and .config artifacts
         uses: actions/upload-artifact@v4
