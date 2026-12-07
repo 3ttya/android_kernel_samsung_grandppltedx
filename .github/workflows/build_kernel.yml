@@ -1,4 +1,4 @@
-name: Build J2 Prime (SM-G532G) Enhanced 3.18 Kernel
+name: Build J2 Prime (SM-G532G) Enhanced 3.18.22 Kernel
 
 on:
   workflow_dispatch:
@@ -11,9 +11,6 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     steps:
-      - name: Checkout kernel repository
-        uses: actions/checkout@v4
-
       - name: Install host build dependencies
         run: |
           sudo apt-get update
@@ -35,8 +32,20 @@ jobs:
             "${{ runner.temp }}/tc"
           ln -sf real-arm-linux-androideabi-gcc "${{ runner.temp }}/tc/bin/arm-linux-androideabi-gcc"
 
-      - name: Ensure SWAP + ZRAM + OverlayFS + TmpfsXattr + Kprobes flags
+      - name: Clone exact LOS 18.1 kernel source (3.18.22 / mali-r7p0)
         run: |
+          rm -rf kernel-src
+          git clone --depth=1 -b lineage-18.1 \
+            https://github.com/RodrigoAyuso/android_kernel_samsung_grandppltedx.git \
+            kernel-src
+
+      - name: Patch defconfig for SWAP, ZRAM, Magisk/Zygisk/PIF & 64-bit Binder
+        working-directory: kernel-src
+        run: |
+          if grep -q '^EXPORT_SYMBOL_GPL(page_mapping);' mm/util.c; then
+            sed -i '/^EXPORT_SYMBOL_GPL(page_mapping);$/d' mm/util.c
+          fi
+          sed -i '/ANDROID_BINDER_IPC_32BIT/d' arch/arm/configs/mt6737t-grandpplte_defconfig
           bash scripts/config --file arch/arm/configs/mt6737t-grandpplte_defconfig \
             --set-str CROSS_COMPILE "" \
             --enable SWAP \
@@ -46,6 +55,8 @@ jobs:
             --enable BPF \
             --enable BPF_SYSCALL \
             --enable BPF_JIT \
+            --enable NETFILTER_XT_MATCH_BPF \
+            --enable NET_CLS_BPF \
             --enable MODULES \
             --enable MODULE_UNLOAD \
             --enable KPROBES \
@@ -53,21 +64,33 @@ jobs:
             --enable OVERLAY_FS \
             --enable TMPFS \
             --enable TMPFS_POSIX_ACL \
-            --enable TMPFS_XATTR
+            --enable TMPFS_XATTR \
+            --disable ANDROID_BINDER_IPC_32BIT \
+            --disable SECURITY_SELINUX_ALWAYS_PERMISSIVE
 
       - name: Configure and compile zImage
+        working-directory: kernel-src
         run: |
-          TC="${{ runner.temp }}/tc/bin/arm-linux-androidkernel-"
-          "${TC}gcc" --version
-          "${TC}ld" --version
-          make O=out ARCH=arm SUBARCH=arm CROSS_COMPILE="${TC}" mt6737t-grandpplte_defconfig
-          grep -E "^CONFIG_(SWAP|ZRAM|BPF|BPF_SYSCALL|CGROUP_FREEZER|MODULES|KPROBES|KRETPROBES|OVERLAY_FS|TMPFS_XATTR|TMPFS_POSIX_ACL)=" out/.config
-          make O=out ARCH=arm SUBARCH=arm CROSS_COMPILE="${TC}" LOCALVERSION="-j2p-enhanced" HOSTCC="gcc -fcommon" -j"$(nproc)" zImage
+          export ARCH=arm
+          export SUBARCH=arm
+          export CROSS_COMPILE="${{ runner.temp }}/tc/bin/arm-linux-androidkernel-"
+          "${CROSS_COMPILE}gcc" --version
+          "${CROSS_COMPILE}ld" --version
+          make O=out ARCH=arm SUBARCH=arm CROSS_COMPILE="${CROSS_COMPILE}" mt6737t-grandpplte_defconfig
+          grep -E "^CONFIG_(SWAP|ZRAM|BPF|BPF_SYSCALL|CGROUP_FREEZER|MODULES|KPROBES|KRETPROBES|OVERLAY_FS|TMPFS_XATTR|TMPFS_POSIX_ACL)=|BINDER_IPC_32BIT|ALWAYS_PERMISSIVE" out/.config || true
+          ! grep -q "^CONFIG_ANDROID_BINDER_IPC_32BIT=y" out/.config
+          ! grep -q "^CONFIG_SECURITY_SELINUX_ALWAYS_PERMISSIVE=y" out/.config
+          grep -q "^CONFIG_SWAP=y" out/.config
+          grep -q "^CONFIG_ZRAM=y" out/.config
+          grep -q "^CONFIG_OVERLAY_FS=y" out/.config
+          grep -q "^CONFIG_TMPFS_XATTR=y" out/.config
+          grep -q "^CONFIG_KPROBES=y" out/.config
+          make O=out ARCH=arm SUBARCH=arm CROSS_COMPILE="${CROSS_COMPILE}" LOCALVERSION="-j2p-enhanced" HOSTCC="gcc -fcommon" -j"$(nproc)" zImage
 
       - name: Upload zImage and .config artifacts
         uses: actions/upload-artifact@v4
         with:
           name: grandppltedx-enhanced-zImage
           path: |
-            out/arch/arm/boot/zImage
-            out/.config
+            kernel-src/out/arch/arm/boot/zImage
+            kernel-src/out/.config
