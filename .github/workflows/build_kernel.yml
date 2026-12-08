@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       build_manager:
-        description: "Build matching armeabi-v7a BakaSU Manager APK (already built; enable only if rebuilding APK)"
+        description: "Build matching armeabi-v7a BakaSU Manager APK (auto-aligns official signature check)"
         required: false
-        default: false
+        default: true
         type: boolean
       ksu_expected_size:
         description: "Manager cert size hex (pre-filled from built Manager APK)"
@@ -95,19 +95,7 @@ jobs:
           mkdir -p target/armv7-linux-androideabi/release
           cp -f userspace/ksud/target/armv7-linux-androideabi/release/ksud target/armv7-linux-androideabi/release/ksud
 
-      - name: Build Manager APK (release)
-        working-directory: bakasu/manager
-        run: |
-          chmod +x gradlew
-          ./gradlew assembleRelease -Pcommit="$(git rev-parse HEAD)"
-          APK_DIR="app/build/outputs/apk/release"
-          ls -la "$APK_DIR"
-          if ls "$APK_DIR"/*armeabi-v7a*.apk >/dev/null 2>&1; then
-            find "$APK_DIR" -maxdepth 1 -type f -name "*.apk" ! -name "*armeabi-v7a*" -delete
-          fi
-          ls -la "$APK_DIR"
-
-      - name: Prepare signing keystore & extract signature
+      - name: Prepare signing keystore, signature & align KsuCli.kt
         id: sign-prep
         working-directory: bakasu
         env:
@@ -146,10 +134,28 @@ jobs:
             -file manager-cert.der
 
           SIZE_DEC=$(stat -c%s manager-cert.der)
-          SIZE_HEX=$(printf '0x%04x' "$SIZE_DEC")
+          SIZE_HEX_KERN=$(printf '0x%04x' "$SIZE_DEC")
+          SIZE_HEX_KSUD=$(printf '0x%x' "$SIZE_DEC")
           HASH=$(sha256sum manager-cert.der | awk '{print $1}')
 
-          echo "expected_size=$SIZE_HEX" >> "$GITHUB_OUTPUT"
+          python3 - <<PY
+          import pathlib, re
+          p = pathlib.Path("manager/app/src/main/java/org/bakasu/bakasu/data/shell/KsuCli.kt")
+          txt = p.read_text(encoding="utf-8")
+          new_line = f'            .orEmpty() == "size: {SIZE_HEX_KSUD}, hash: {HASH}"'
+          patched, n = re.subn(
+              r'^\s*\.orEmpty\(\)\s*==\s*"size:\s*0x[0-9a-fA-F]+,\s*hash:\s*[0-9a-fA-F]{64}"$',
+              new_line,
+              txt,
+              count=1,
+              flags=re.M,
+          )
+          assert n == 1, f"KsuCli.kt signature line match count={n}"
+          p.write_text(patched, encoding="utf-8")
+          print(f"Aligned KsuCli.kt official check to size={SIZE_HEX_KSUD} hash={HASH}")
+          PY
+
+          echo "expected_size=$SIZE_HEX_KERN" >> "$GITHUB_OUTPUT"
           echo "expected_hash=$HASH" >> "$GITHUB_OUTPUT"
 
           {
@@ -161,9 +167,21 @@ jobs:
 
           {
             echo "### BakaSU Manager (armeabi-v7a) Signature"
-            echo "- \`KSU_EXPECTED_SIZE\`: \`$SIZE_HEX\` ($SIZE_DEC bytes)"
+            echo "- \`KSU_EXPECTED_SIZE\`: \`$SIZE_HEX_KERN\` (\`ksud debug get-sign\`: \`$SIZE_HEX_KSUD\`, $SIZE_DEC bytes)"
             echo "- \`KSU_EXPECTED_HASH\`: \`$HASH\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build Manager APK (release)
+        working-directory: bakasu/manager
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease -Pcommit="$(git rev-parse HEAD)"
+          APK_DIR="app/build/outputs/apk/release"
+          ls -la "$APK_DIR"
+          if ls "$APK_DIR"/*armeabi-v7a*.apk >/dev/null 2>&1; then
+            find "$APK_DIR" -maxdepth 1 -type f -name "*.apk" ! -name "*armeabi-v7a*" -delete
+          fi
+          ls -la "$APK_DIR"
 
       - name: Repack and resign armeabi-v7a Manager APK
         working-directory: bakasu
@@ -255,6 +273,49 @@ jobs:
               ("drivers/misc/mediatek/usb20/mt6735/usb20.c",
                "\t\tif (polling_vbus)\n\t\t\tDBG(0, \"[MUSB] polling_vbus!! return\\n\");\n\n\t\treturn;\n\t}\n#endif\n#endif\n\tmusb_stop(mtk_musb);\n",
                "\t\tif (polling_vbus)\n\t\t\tDBG(0, \"[MUSB] polling_vbus!! return\\n\");\n\n\t\treturn;\n\t}\n#endif\n#else\n\tif (!mtk_musb)\n\t\treturn;\n#endif\n\tmusb_stop(mtk_musb);\n", 1),
+              # --- J2 Prime v3: dual_role_usb sysfs for Android 11 USB HAL, SELinux Enforcing, kallsyms KSU hide ---
+              ("drivers/usb/gadget/android.c",
+               "static DEVICE_ATTR(state, S_IRUGO, state_show, NULL);\n",
+               "static DEVICE_ATTR(state, S_IRUGO, state_show, NULL);\n\n/* Virtual dual_role_usb class for Android 11 UsbPortManager / Settings USB Preferences */\nstatic struct class *j2_dual_role_class;\nstatic struct device *j2_dual_role_dev;\nstatic atomic_t j2_dual_role_state = ATOMIC_INIT(0);\nstatic struct work_struct j2_dual_role_work;\nstatic int j2_dual_role_last_sent = -1;\n\nstatic void j2_dual_role_uevent_work(struct work_struct *w)\n{\n\tint st = atomic_read(&j2_dual_role_state);\n\tif (j2_dual_role_dev && st != j2_dual_role_last_sent) {\n\t\tj2_dual_role_last_sent = st;\n\t\tkobject_uevent(&j2_dual_role_dev->kobj, KOBJ_CHANGE);\n\t}\n}\n\nvoid j2_dual_role_set_state(int state)\n{\n\tif (atomic_xchg(&j2_dual_role_state, state) != state && j2_dual_role_dev)\n\t\tschedule_work(&j2_dual_role_work);\n}\nEXPORT_SYMBOL_GPL(j2_dual_role_set_state);\n\nstatic ssize_t supported_modes_show(struct device *pdev, struct device_attribute *attr, char *buf)\n{\n\treturn sprintf(buf, \"ufp\\n\");\n}\n\nstatic ssize_t mode_show(struct device *pdev, struct device_attribute *attr, char *buf)\n{\n\tint st = atomic_read(&j2_dual_role_state);\n\treturn sprintf(buf, \"%s\\n\", st == 2 ? \"dfp\" : (st == 1 ? \"ufp\" : \"none\"));\n}\n\nstatic ssize_t power_role_show(struct device *pdev, struct device_attribute *attr, char *buf)\n{\n\tint st = atomic_read(&j2_dual_role_state);\n\treturn sprintf(buf, \"%s\\n\", st == 2 ? \"source\" : (st == 1 ? \"sink\" : \"none\"));\n}\n\nstatic ssize_t data_role_show(struct device *pdev, struct device_attribute *attr, char *buf)\n{\n\tint st = atomic_read(&j2_dual_role_state);\n\treturn sprintf(buf, \"%s\\n\", st == 2 ? \"host\" : (st == 1 ? \"device\" : \"none\"));\n}\n\nstatic DEVICE_ATTR(supported_modes, S_IRUGO, supported_modes_show, NULL);\nstatic DEVICE_ATTR(mode, S_IRUGO, mode_show, NULL);\nstatic DEVICE_ATTR(power_role, S_IRUGO, power_role_show, NULL);\nstatic DEVICE_ATTR(data_role, S_IRUGO, data_role_show, NULL);\n\nstatic struct device_attribute *j2_dual_role_attrs[] = {\n\t&dev_attr_supported_modes,\n\t&dev_attr_mode,\n\t&dev_attr_power_role,\n\t&dev_attr_data_role,\n\tNULL\n};\n\nstatic void j2_dual_role_init_device(void)\n{\n\tstruct device_attribute **a = j2_dual_role_attrs;\n\tj2_dual_role_class = class_create(THIS_MODULE, \"dual_role_usb\");\n\tif (IS_ERR(j2_dual_role_class)) {\n\t\tj2_dual_role_class = NULL;\n\t\treturn;\n\t}\n\tj2_dual_role_dev = device_create(j2_dual_role_class, NULL, MKDEV(0, 0), NULL, \"otg_default\");\n\tif (IS_ERR(j2_dual_role_dev)) {\n\t\tj2_dual_role_dev = NULL;\n\t\tclass_destroy(j2_dual_role_class);\n\t\tj2_dual_role_class = NULL;\n\t\treturn;\n\t}\n\tINIT_WORK(&j2_dual_role_work, j2_dual_role_uevent_work);\n\twhile (*a) {\n\t\tif (device_create_file(j2_dual_role_dev, *a))\n\t\t\tbreak;\n\t\ta++;\n\t}\n}\n", 1),
+              ("drivers/usb/gadget/android.c",
+               "\tif (uevent_envp) {\n\t\tkobject_uevent_env(&dev->dev->kobj, KOBJ_CHANGE, uevent_envp);\n",
+               "\tif (uevent_envp) {\n\t\tif (atomic_read(&j2_dual_role_state) != 2 && (cdev->config || dev->connected))\n\t\t\tj2_dual_role_set_state(1);\n\t\tkobject_uevent_env(&dev->dev->kobj, KOBJ_CHANGE, uevent_envp);\n", 1),
+              ("drivers/usb/gadget/android.c",
+               "\t_android_dev = dev;\n\n\terr = usb_composite_probe(&android_usb_driver);\n",
+               "\tj2_dual_role_init_device();\n\t_android_dev = dev;\n\n\terr = usb_composite_probe(&android_usb_driver);\n", 1),
+              ("drivers/misc/mediatek/usb20/mt6735/usb20.c",
+               "void mt_usb_connect(void)\n{",
+               "#ifdef CONFIG_USB_G_ANDROID\nextern void j2_dual_role_set_state(int state);\n#else\nstatic inline void j2_dual_role_set_state(int state) {}\n#endif\n\nvoid mt_usb_connect(void)\n{", 1),
+              ("drivers/misc/mediatek/usb20/mt6735/usb20.c",
+               "\tDBG(0, \"[MUSB] USB connect\\n\");\n}\n",
+               "\tj2_dual_role_set_state(1);\n\tDBG(0, \"[MUSB] USB connect\\n\");\n}\n", 1),
+              ("drivers/misc/mediatek/usb20/mt6735/usb20.c",
+               "\tDBG(0, \"[MUSB] USB disconnect\\n\");\n}\n",
+               "\tj2_dual_role_set_state(0);\n\tDBG(0, \"[MUSB] USB disconnect\\n\");\n}\n", 1),
+              ("drivers/misc/mediatek/usb20/mt6735/usb20_host.c",
+               "void mtk_id_event(int enable)\n{",
+               "#ifdef CONFIG_USB_G_ANDROID\nextern void j2_dual_role_set_state(int state);\n#else\nstatic inline void j2_dual_role_set_state(int state) {}\n#endif\n\nvoid mtk_id_event(int enable)\n{", 1),
+              ("drivers/misc/mediatek/usb20/mt6735/usb20_host.c",
+               "\tswitch_set_state((struct switch_dev *)&otg_state, mtk_musb->is_host);\n\n\tif (mtk_musb->is_host)\n",
+               "\tswitch_set_state((struct switch_dev *)&otg_state, mtk_musb->is_host);\n\tj2_dual_role_set_state(mtk_musb->is_host ? 2 : 0);\n\n\tif (mtk_musb->is_host)\n", 1),
+              ("drivers/misc/mediatek/usb20/mt6735/usb20_host.c",
+               "\tswitch_set_state((struct switch_dev *)&otg_state, mtk_musb->is_host);\n\n\tif (mtk_musb->is_host) {\n",
+               "\tswitch_set_state((struct switch_dev *)&otg_state, mtk_musb->is_host);\n\tj2_dual_role_set_state(mtk_musb->is_host ? 2 : 0);\n\n\tif (mtk_musb->is_host) {\n", 1),
+              ("security/selinux/hooks.c",
+               "__setup(\"enforcing=\", enforcing_setup);\n#endif\n",
+               "__setup(\"enforcing=\", enforcing_setup);\n\nstatic int __init androidboot_selinux_setup(char *str)\n{\n\tif (!strcmp(str, \"enforcing\"))\n\t\tselinux_enforcing = 1;\n\telse if (!strcmp(str, \"permissive\"))\n\t\tselinux_enforcing = 0;\n\treturn 1;\n}\n__setup(\"androidboot.selinux=\", androidboot_selinux_setup);\n#endif\n", 1),
+              ("security/selinux/selinuxfs.c",
+               "\tnew_value = 0;\n\n\tif (new_value != selinux_enforcing) {",
+               "\tif (!new_value && task_pid_nr(current) == 1 &&\n\t    strstr(saved_command_line, \"androidboot.selinux=enforcing\")) {\n\t\tlength = count;\n\t\tgoto out;\n\t}\n\n\tif (new_value != selinux_enforcing) {", 1),
+              ("kernel/kallsyms.c",
+               "#include <linux/sched.h>\t/* for cond_resched */\n",
+               "#include <linux/sched.h>\t/* for cond_resched */\n#include <linux/cred.h>\n", 1),
+              ("kernel/kallsyms.c",
+               "\t/* Some debugging symbols have no name.  Ignore them. */\n\tif (!iter->name[0])\n\t\treturn 0;\n",
+               "\t/* Some debugging symbols have no name.  Ignore them. */\n\tif (!iter->name[0])\n\t\treturn 0;\n\n#ifdef CONFIG_KSU\n\tif (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&\n\t    (strstr(iter->name, \"ksu_\") ||\n\t     strstr(iter->name, \"_ksu\") ||\n\t     !strncmp(iter->name, \"ksu\", 3) ||\n\t     strstr(iter->name, \"try_umount\")))\n\t\treturn 0;\n#endif\n", 1),
+              ("BakaSU/kernel/selinux/rules.c",
+               "    ksu_allow(db, \"init\", \"adb_data_file\", \"dir\", ALL); // #1289\n",
+               "    ksu_allow(db, \"init\", \"adb_data_file\", \"dir\", ALL); // #1289\n    ksu_allow(db, \"init\", \"hal_audio_default\", \"process\", \"noatsecure\");\n    ksu_allow(db, \"init\", \"hal_camera_default\", \"process\", \"noatsecure\");\n    ksu_allow(db, \"init\", \"su\", \"process\", \"noatsecure\");\n    ksu_allow(db, \"su\", \"shell_exec\", \"file\", ALL);\n    ksu_allow(db, \"su\", \"vendor_shell_exec\", \"file\", ALL);\n", 1),
               ("drivers/input/input.c",
                '\t\t\t\tDTSI_TO;\n\t\t\t\tif (err) {\n\t\t\t\t\tpr_debug("Failed to get [%d] param table property\\n", i);\n\t\t\t\t}\n',
                '\t\t\t\tDTSI_TO;\n\t\t\t\tif (err) {\n\t\t\t\t\tpr_debug("Failed to get [%d] param table property\\n", i);\n\t\t\t\t}\n#ifdef CONFIG_ARCH_MTK_PROJECT\n\t\t\t\tif (dt_infor->param_tables[i].cpu_freq > 819000)\n\t\t\t\t\tdt_infor->param_tables[i].cpu_freq = 819000;\n\t\t\t\tif (dt_infor->param_tables[i].core_num_lock > 2)\n\t\t\t\t\tdt_infor->param_tables[i].core_num_lock = 2;\n\t\t\t\tif (dt_infor->param_tables[i].head_time > 120)\n\t\t\t\t\tdt_infor->param_tables[i].head_time = 120;\n\t\t\t\tif (dt_infor->param_tables[i].tail_time > 100)\n\t\t\t\t\tdt_infor->param_tables[i].tail_time = 100;\n#endif\n', 1),
@@ -507,6 +568,9 @@ jobs:
             --disable SND_DEBUG_VERBOSE \
             --disable SND_PCM_XRUN_DEBUG \
             --disable USB_DEBUG_DETAILED_LOG \
+            --disable USB_ANDROID_SAMSUNG_COMPOSITE \
+            --disable USB_ANDROID_SAMSUNG_MTP \
+            --disable USB_ANDROID_SAMSUNG_SIDESYNC \
             --disable SDFAT_DEBUG
 
       - name: Configure and compile zImage + BakaSU
@@ -540,6 +604,7 @@ jobs:
           grep -q "^CONFIG_KSU_MANUAL_HOOK=y" out/.config
           ! grep -q "^CONFIG_KSU_SUSFS=y" out/.config
           ! grep -q "^CONFIG_KSU_TRACEPOINT_HOOK=y" out/.config
+          ! grep -q "^CONFIG_USB_ANDROID_SAMSUNG_COMPOSITE=y" out/.config
           grep -q "^CONFIG_KSU_MULTI_MANAGER_SUPPORT=y" out/.config
 
           # Pre-install sanitised UAPI headers into out/usr for BakaSU preinit runner
@@ -558,6 +623,7 @@ jobs:
 
           set -o pipefail
           make O=out ARCH=arm SUBARCH=arm CROSS_COMPILE="${CROSS_COMPILE}" \
+            KBUILD_BUILD_TIMESTAMP="Mon Feb  5 12:00:00 UTC 2024" \
             LOCALVERSION="-j2p-v2-bakasu" HOSTCC="gcc -fcommon" \
             "${KSU_MAKE_ARGS[@]}" \
             -j"$(nproc)" zImage 2>&1 | tee build.log || {
