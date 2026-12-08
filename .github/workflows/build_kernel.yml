@@ -344,6 +344,9 @@ jobs:
               ("fs/sdfat/sdfat.h",
                "#else /* CONFIG_SDFAT_DEBUG */\n\n#define sdfat_debug_check_clusters(inode)\n#define sdfat_debug_bug_on(expr)\n\n#endif /* CONFIG_SDFAT_DEBUG */\n",
                "#else /* CONFIG_SDFAT_DEBUG */\n\n#define sdfat_debug_check_clusters(inode)\n#define sdfat_debug_bug_on(expr)\n#define sdfat_debug_warn_on(expr)\n\n#endif /* CONFIG_SDFAT_DEBUG */\n", 1),
+              ("drivers/mmc/host/mediatek/mt6735/mt_sd.h",
+               "#include <generated/autoconf.h>\n#include <linux/pm.h>\n#include <linux/mmc/sdio_func.h>\n",
+               "#include <generated/autoconf.h>\n#include <linux/pm.h>\n#include <linux/semaphore.h>\n#include <linux/mmc/sdio_func.h>\n", 1),
 
               # --- BakaSU 3.18.22 + ARM32 + GCC 4.9 compat fixes ---
               ("BakaSU/kernel/compat/kernel_compat.h",
