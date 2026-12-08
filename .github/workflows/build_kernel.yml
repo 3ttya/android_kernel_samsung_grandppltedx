@@ -4,19 +4,19 @@ on:
   workflow_dispatch:
     inputs:
       build_manager:
-        description: "Build matching armeabi-v7a BakaSU Manager APK and bake its signature into zImage"
+        description: "Build matching armeabi-v7a BakaSU Manager APK (already built; enable only if rebuilding APK)"
         required: false
-        default: true
+        default: false
         type: boolean
       ksu_expected_size:
-        description: "Optional custom Manager cert size hex (only if build_manager is false)"
+        description: "Manager cert size hex (pre-filled from built Manager APK)"
         required: false
-        default: ""
+        default: "0x02dc"
         type: string
       ksu_expected_hash:
-        description: "Optional custom Manager cert SHA-256 hex (only if build_manager is false)"
+        description: "Manager cert SHA-256 hex (pre-filled from built Manager APK)"
         required: false
-        default: ""
+        default: "f57f7b4065a8cbacabd67641aa93e24fe2489c68499ab42b57f2405d16d92aa4"
         type: string
   push:
     paths:
@@ -26,7 +26,7 @@ on:
 jobs:
   build-manager:
     name: Build BakaSU Manager (armeabi-v7a)
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_manager }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_manager }}
     runs-on: ubuntu-latest
     outputs:
       expected_size: ${{ steps.sign-prep.outputs.expected_size }}
@@ -338,6 +338,12 @@ jobs:
               ("drivers/input/touchscreen/bt541/bt541_ts.c",
                "#if 0 /* do not pm */\n#if defined(CONFIG_PM) && !defined(CONFIG_HAS_EARLYSUSPEND)\n\t\t.pm\t\t= &bt541_ts_pm_ops,\n#endif\n#endif\n",
                "/* Allow BT541 touchscreen PM suspend/resume */\n#if defined(CONFIG_PM) && !defined(CONFIG_HAS_EARLYSUSPEND)\n\t\t.pm\t\t= &bt541_ts_pm_ops,\n#endif\n", 1),
+              ("kernel/cpu.c",
+               "#if defined(CONFIG_MTK_CPU_HOTPLUG_DEBUG_1) || \\\n\tdefined(CONFIG_MTK_CPU_HOTPLUG_DEBUG_2)\nRAW_NOTIFIER_HEAD(cpu_chain);\n#else\nstatic RAW_NOTIFIER_HEAD(cpu_chain);\n#endif\n",
+               "RAW_NOTIFIER_HEAD(cpu_chain);\n", 1),
+              ("fs/sdfat/sdfat.h",
+               "#else /* CONFIG_SDFAT_DEBUG */\n\n#define sdfat_debug_check_clusters(inode)\n#define sdfat_debug_bug_on(expr)\n\n#endif /* CONFIG_SDFAT_DEBUG */\n",
+               "#else /* CONFIG_SDFAT_DEBUG */\n\n#define sdfat_debug_check_clusters(inode)\n#define sdfat_debug_bug_on(expr)\n#define sdfat_debug_warn_on(expr)\n\n#endif /* CONFIG_SDFAT_DEBUG */\n", 1),
 
               # --- BakaSU 3.18.22 + ARM32 + GCC 4.9 compat fixes ---
               ("BakaSU/kernel/compat/kernel_compat.h",
@@ -496,8 +502,8 @@ jobs:
         env:
           JOB_SIZE: ${{ needs.build-manager.outputs.expected_size }}
           JOB_HASH: ${{ needs.build-manager.outputs.expected_hash }}
-          INPUT_SIZE: ${{ inputs.ksu_expected_size }}
-          INPUT_HASH: ${{ inputs.ksu_expected_hash }}
+          INPUT_SIZE: ${{ inputs.ksu_expected_size || '0x02dc' }}
+          INPUT_HASH: ${{ inputs.ksu_expected_hash || 'f57f7b4065a8cbacabd67641aa93e24fe2489c68499ab42b57f2405d16d92aa4' }}
         run: |
           export ARCH=arm
           export SUBARCH=arm
