@@ -18,6 +18,16 @@ on:
         required: false
         default: "f57f7b4065a8cbacabd67641aa93e24fe2489c68499ab42b57f2405d16d92aa4"
         type: string
+      spoof_manager:
+        description: "Randomize Manager package name & spoof app label to hide from detection"
+        required: false
+        default: true
+        type: boolean
+      spoof_app_name:
+        description: "Display app name when spoof_manager is enabled"
+        required: false
+        default: "System Config"
+        type: string
   push:
     paths:
       - ".github/workflows/**"
@@ -25,7 +35,8 @@ on:
 
 jobs:
   build-manager:
-    name: Build BakaSU Manager (armeabi-v7a)
+    name: Build BakaSU Manager (armeabi-v7a + Embedded ReZygisk & Mountify)
+    needs: [build-rezygisk, build-mountify]
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_manager }}
     runs-on: ubuntu-latest
     outputs:
@@ -36,6 +47,663 @@ jobs:
         run: |
           rm -rf bakasu
           git clone https://github.com/Baka-SU/BakaSU.git bakasu
+
+      - name: Download ReZygisk & Mountify ZIPs for embedding in ksud
+        uses: actions/download-artifact@v4
+        with:
+          path: bakasu/tmp-embedded
+
+      - name: Place embedded module ZIPs into ksud assets
+        run: |
+          RZ_ZIP=$(find bakasu/tmp-embedded/ReZygisk-armeabi-v7a -type f -name "*.zip" | head -n 1)
+          MF_ZIP=$(find bakasu/tmp-embedded/Mountify-BakaSU-ARM32 -type f -name "*.zip" | head -n 1)
+          test -s "$RZ_ZIP"
+          test -s "$MF_ZIP"
+          mkdir -p bakasu/userspace/ksud/bin/arm
+          cp -f "$RZ_ZIP" bakasu/userspace/ksud/bin/arm/rezygisk.zip
+          cp -f "$MF_ZIP" bakasu/userspace/ksud/bin/arm/mountify.zip
+          ls -lh bakasu/userspace/ksud/bin/arm/rezygisk.zip bakasu/userspace/ksud/bin/arm/mountify.zip
+
+      - name: Patch BakaSU features, Bootloop Guard & Manager enhancements
+        working-directory: bakasu
+        run: |
+          python3 - <<'PY'
+          import pathlib
+
+          def patch_once(rel_path, old, new):
+              p = pathlib.Path(rel_path)
+              txt = p.read_text(encoding="utf-8")
+              cnt = txt.count(old)
+              assert cnt == 1, f"{rel_path}: expected 1 match for anchor, got {cnt}"
+              p.write_text(txt.replace(old, new, 1), encoding="utf-8")
+
+          # 1. UAPI feature IDs (7..11)
+          patch_once(
+              "uapi/feature.h",
+              "    // 5 was webview_zygote_umount (v3.3.0), keep it unused so stale configs don't apply\n"
+              "    KSU_FEATURE_SHELL_SU_ADB_ONLY = 6,\n\n"
+              "    KSU_FEATURE_MAX\n};",
+              "    // 5 was webview_zygote_umount (v3.3.0), keep it unused so stale configs don't apply\n"
+              "    KSU_FEATURE_SHELL_SU_ADB_ONLY = 6,\n"
+              "    KSU_FEATURE_AVC_SPOOF = 7,\n"
+              "    KSU_FEATURE_MOUNT_HIDE = 8,\n"
+              "    KSU_FEATURE_MAPS_HIDE = 9,\n"
+              "    KSU_FEATURE_HOSTS_REDIRECT = 10,\n"
+              "    KSU_FEATURE_STEALTH_VFS = 11,\n\n"
+              "    KSU_FEATURE_MAX\n};",
+          )
+
+          # 2. ksud feature_id.rs (add IDs 7..11 + alias 10003 -> AvcSpoof)
+          patch_once(
+              "userspace/ksud/src/feature_id.rs",
+              "    ShellSuAdbOnly = 6,\n}",
+              "    ShellSuAdbOnly = 6,\n"
+              "    AvcSpoof = 7,\n"
+              "    MountHide = 8,\n"
+              "    MapsHide = 9,\n"
+              "    HostsRedirect = 10,\n"
+              "    StealthVfs = 11,\n}",
+          )
+          patch_once(
+              "userspace/ksud/src/feature_id.rs",
+              "    pub const ALL: [Self; 6] = [\n"
+              "        Self::SuCompat,\n"
+              "        Self::KernelUmount,\n"
+              "        Self::Sulog,\n"
+              "        Self::AdbRoot,\n"
+              "        Self::SelinuxHide,\n"
+              "        Self::ShellSuAdbOnly,\n"
+              "    ];\n",
+              "    pub const ALL: [Self; 11] = [\n"
+              "        Self::SuCompat,\n"
+              "        Self::KernelUmount,\n"
+              "        Self::Sulog,\n"
+              "        Self::AdbRoot,\n"
+              "        Self::SelinuxHide,\n"
+              "        Self::ShellSuAdbOnly,\n"
+              "        Self::AvcSpoof,\n"
+              "        Self::MountHide,\n"
+              "        Self::MapsHide,\n"
+              "        Self::HostsRedirect,\n"
+              "        Self::StealthVfs,\n"
+              "    ];\n",
+          )
+          patch_once(
+              "userspace/ksud/src/feature_id.rs",
+              "            6 => Some(Self::ShellSuAdbOnly),\n            _ => None,\n",
+              "            6 => Some(Self::ShellSuAdbOnly),\n"
+              "            7 | 10003 => Some(Self::AvcSpoof),\n"
+              "            8 => Some(Self::MountHide),\n"
+              "            9 => Some(Self::MapsHide),\n"
+              "            10 => Some(Self::HostsRedirect),\n"
+              "            11 => Some(Self::StealthVfs),\n"
+              "            _ => None,\n",
+          )
+          patch_once(
+              "userspace/ksud/src/feature_id.rs",
+              '            Self::ShellSuAdbOnly => "shell_su_adb_only",\n        }\n',
+              '            Self::ShellSuAdbOnly => "shell_su_adb_only",\n'
+              '            Self::AvcSpoof => "avc_spoof",\n'
+              '            Self::MountHide => "mount_hide",\n'
+              '            Self::MapsHide => "maps_hide",\n'
+              '            Self::HostsRedirect => "hosts_redirect",\n'
+              '            Self::StealthVfs => "stealth_vfs",\n'
+              "        }\n",
+          )
+          patch_once(
+              "userspace/ksud/src/feature_id.rs",
+              '            Self::ShellSuAdbOnly => {\n'
+              '                "Shell SU ADB Only - when shell is granted root, additionally require the process to be spawned by adbd or a KernelSU root process (ksu domain)"\n'
+              '            }\n        }\n',
+              '            Self::ShellSuAdbOnly => {\n'
+              '                "Shell SU ADB Only - when shell is granted root, additionally require the process to be spawned by adbd or a KernelSU root process (ksu domain)"\n'
+              '            }\n'
+              '            Self::AvcSpoof => "AVC Spoof - mask u:r:su:s0 labels in SELinux audit logs",\n'
+              '            Self::MountHide => "Mount Hide - hide KSU and overlayfs mounts from /proc/mounts and mountinfo",\n'
+              '            Self::MapsHide => "Maps Hide - hide /data/adb, Zygisk and RomCloak entries in /proc/*/maps",\n'
+              '            Self::HostsRedirect => "Hosts Redirect - redirect /system/etc/hosts reads to /data/adb/hosts",\n'
+              '            Self::StealthVfs => "Stealth VFS - hide /data/adb, addon.d and Lineage traces from untrusted apps",\n'
+              "        }\n",
+          )
+          patch_once(
+              "userspace/ksud/src/feature_id.rs",
+              '        "shell_su_adb_only" | "6" => Ok(FeatureId::ShellSuAdbOnly),\n',
+              '        "shell_su_adb_only" | "6" => Ok(FeatureId::ShellSuAdbOnly),\n'
+              '        "avc_spoof" | "7" | "10003" => Ok(FeatureId::AvcSpoof),\n'
+              '        "mount_hide" | "8" => Ok(FeatureId::MountHide),\n'
+              '        "maps_hide" | "9" => Ok(FeatureId::MapsHide),\n'
+              '        "hosts_redirect" | "10" => Ok(FeatureId::HostsRedirect),\n'
+              '        "stealth_vfs" | "11" => Ok(FeatureId::StealthVfs),\n',
+          )
+
+          # 3. ksud Bootloop Guard in init_event.rs (2 incomplete boots -> 3rd boot auto-disables modules)
+          patch_once(
+              "userspace/ksud/src/android/init_event.rs",
+              "    if safe_mode {\n"
+              '        warn!("safe mode, skip post-fs-data scripts and disable all modules!");\n'
+              "        if let Err(e) = module::disable_all_modules() {\n"
+              '            warn!("disable all modules failed: {e}");\n'
+              "        }\n"
+              "        return Ok(());\n"
+              "    }\n",
+              "    if safe_mode {\n"
+              '        warn!("safe mode, skip post-fs-data scripts and disable all modules!");\n'
+              "        if let Err(e) = module::disable_all_modules() {\n"
+              '            warn!("disable all modules failed: {e}");\n'
+              "        }\n"
+              "        return Ok(());\n"
+              "    }\n\n"
+              "    // J2P Bootloop Guard (KittiSU-inspired): disable modules if >2 consecutive incomplete boots\n"
+              "    {\n"
+              '        let boot_count_path = std::path::Path::new("/data/adb/ksu/.boot_count");\n'
+              '        let _ = std::fs::create_dir_all("/data/adb/ksu");\n'
+              "        let mut count: u32 = std::fs::read_to_string(boot_count_path)\n"
+              "            .ok()\n"
+              "            .and_then(|s| s.trim().parse::<u32>().ok())\n"
+              "            .unwrap_or(0);\n"
+              "        count = count.saturating_add(1);\n"
+              "        let _ = std::fs::write(boot_count_path, count.to_string());\n"
+              "        if count > 2 {\n"
+              '            warn!("Bootloop Guard triggered (boot_count={count}): disabling all modules!");\n'
+              "            let _ = module::disable_all_modules();\n"
+              '            let _ = std::fs::write("/data/adb/ksu/.bootloop_triggered", count.to_string());\n'
+              '            let _ = std::fs::write(boot_count_path, "0");\n'
+              "            return Ok(());\n"
+              "        }\n"
+              "    }\n\n"
+              "    // J2P ROM-resident RomCloak auto-sync (/system/etc/j2prime/romcloak -> /data/adb/modules/romcloak_j2p)\n"
+              "    {\n"
+              '        let rom_rc_so = Path::new("/system/etc/j2prime/romcloak/zygisk/armeabi-v7a.so");\n'
+              '        let rom_rc_prop = Path::new("/system/etc/j2prime/romcloak/module.prop");\n'
+              '        let live_rc = Path::new("/data/adb/modules/romcloak_j2p");\n'
+              '        let live_rc_zygisk = live_rc.join("zygisk");\n'
+              '        let live_rc_so = live_rc_zygisk.join("armeabi-v7a.so");\n'
+              '        let live_rc_prop = live_rc.join("module.prop");\n'
+              '        let removed_mark = Path::new("/data/adb/ksu/.j2_romcloak_user_removed");\n'
+              "        if rom_rc_so.is_file()\n"
+              "            && rom_rc_prop.is_file()\n"
+              "            && !removed_mark.exists()\n"
+              "            && !live_rc.join(defs::REMOVE_FILE_NAME).exists()\n"
+              "        {\n"
+              "            let need_sync = !live_rc_so.is_file()\n"
+              "                || std::fs::metadata(rom_rc_so).map(|m| m.len()).unwrap_or(0)\n"
+              "                    != std::fs::metadata(&live_rc_so).map(|m| m.len()).unwrap_or(0);\n"
+              "            if need_sync {\n"
+              "                use std::os::unix::fs::PermissionsExt;\n"
+              "                let _ = std::fs::create_dir_all(&live_rc_zygisk);\n"
+              '                let _ = std::fs::create_dir_all("/data/adb/romcloak");\n'
+              "                let _ = std::fs::copy(rom_rc_prop, &live_rc_prop);\n"
+              "                let _ = std::fs::copy(rom_rc_so, &live_rc_so);\n"
+              "                let _ = std::fs::set_permissions(live_rc, std::fs::Permissions::from_mode(0o755));\n"
+              "                let _ = std::fs::set_permissions(&live_rc_zygisk, std::fs::Permissions::from_mode(0o755));\n"
+              "                let _ = std::fs::set_permissions(&live_rc_prop, std::fs::Permissions::from_mode(0o644));\n"
+              "                let _ = std::fs::set_permissions(&live_rc_so, std::fs::Permissions::from_mode(0o644));\n"
+              '                info!("Synced ROM-resident RomCloak into /data/adb/modules/romcloak_j2p");\n'
+              "            }\n"
+              "        }\n"
+              "    }\n",
+          )
+          patch_once(
+              "userspace/ksud/src/android/init_event.rs",
+              '    info!("on_boot_completed triggered!");\n',
+              '    info!("on_boot_completed triggered!");\n'
+              '    let _ = std::fs::write("/data/adb/ksu/.boot_count", "0");\n'
+              "    if !is_safe_mode() {\n"
+              "        if let Err(e) = crate::android::module::provision_embedded(false) {\n"
+              '            warn!("provision_embedded on boot failed: {e:#}");\n'
+              "        }\n"
+              "    }\n",
+          )
+
+          # 3b. ksud embedded ZIP assets (assets.rs + module/mod.rs + cli.rs) & Manager auto-provision
+          patch_once(
+              "userspace/ksud/src/assets.rs",
+              '            if file == "ksuinit" || file == "waitsys" || file.ends_with(".ko") {\n',
+              '            if file == "ksuinit" || file == "waitsys" || file.ends_with(".ko") || file.ends_with(".zip") {\n',
+          )
+          patch_once(
+              "userspace/ksud/src/android/module/mod.rs",
+              "pub fn list_modules() -> Result<()> {\n",
+              "pub fn provision_embedded(force: bool) -> Result<()> {\n"
+              "    ensure_boot_completed()?;\n"
+              "    let items: [(&str, &str, &str); 2] = [\n"
+              '        ("rezygisk", "rezygisk.zip", "/data/adb/ksu/.j2_rezygisk_provisioned"),\n'
+              '        ("mountify_j2p", "mountify.zip", "/data/adb/ksu/.j2_mountify_provisioned"),\n'
+              "    ];\n"
+              "    for (mod_id, asset_name, marker_path) in items {\n"
+              "        let live_dir = Path::new(defs::MODULE_DIR).join(mod_id);\n"
+              "        let upd_dir = Path::new(defs::MODULE_UPDATE_DIR).join(mod_id);\n"
+              "        let marker = Path::new(marker_path);\n"
+              "        if !force && (live_dir.exists() || upd_dir.exists() || marker.exists()) {\n"
+              "            continue;\n"
+              "        }\n"
+              "        if let Ok(bytes) = crate::assets::get_asset(asset_name) {\n"
+              '            let _ = std::fs::create_dir_all("/data/adb/ksu");\n'
+              '            let tmp_zip = format!("/data/adb/ksu/.tmp_{asset_name}");\n'
+              "            std::fs::write(&tmp_zip, bytes.as_ref())?;\n"
+              "            let res = install_module(&tmp_zip);\n"
+              "            let _ = std::fs::remove_file(&tmp_zip);\n"
+              "            if let Err(e) = res {\n"
+              '                warn!("provision_embedded failed for {mod_id}: {e:#}");\n'
+              "                if force {\n"
+              "                    return Err(e);\n"
+              "                }\n"
+              "            } else {\n"
+              '                let _ = std::fs::write(marker, "1");\n'
+              '                info!("Provisioned embedded module {mod_id}");\n'
+              "            }\n"
+              "        }\n"
+              "    }\n"
+              "    Ok(())\n"
+              "}\n\n"
+              "pub fn list_modules() -> Result<()> {\n",
+          )
+          patch_once(
+              "userspace/ksud/src/android/cli.rs",
+              "    /// list all modules\n    List,\n",
+              "    /// list all modules\n    List,\n\n"
+              "    /// Provision embedded ReZygisk & Mountify modules from ksud binary\n"
+              "    ProvisionEmbedded {\n"
+              "        /// Force reinstall even if previously provisioned\n"
+              "        #[arg(long, default_value_t = false)]\n"
+              "        force: bool,\n"
+              "    },\n",
+          )
+          patch_once(
+              "userspace/ksud/src/android/cli.rs",
+              "                Module::List => module::list_modules(),\n",
+              "                Module::List => module::list_modules(),\n"
+              "                Module::ProvisionEmbedded { force } => module::provision_embedded(force),\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/data/application/ApplicationControlRepository.kt",
+              "            if (Natives.isFullFeatured() && ksuCliRepository.rootAvailable()) {\n"
+              "                ksuCliRepository.install()\n"
+              "            }\n",
+              "            if (Natives.isFullFeatured() && ksuCliRepository.rootAvailable()) {\n"
+              "                ksuCliRepository.install()\n"
+              "                ksuCliRepository.execKsud(\"module provision-embedded\", true)\n"
+              "            }\n",
+          )
+
+          # 4. Manager App Lock (MainActivity.kt) + Stealth Switches & Tools (SettingsPage.kt)
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/MainActivity.kt",
+              "import android.os.Bundle\n",
+              "import android.app.KeyguardManager\n"
+              "import android.os.Bundle\n"
+              "import androidx.activity.result.contract.ActivityResultContracts\n"
+              "import androidx.compose.foundation.layout.Spacer\n"
+              "import androidx.compose.foundation.layout.height\n"
+              "import androidx.compose.material3.Button\n"
+              "import androidx.compose.material3.Surface\n"
+              "import androidx.compose.runtime.getValue\n"
+              "import androidx.compose.runtime.mutableStateOf\n"
+              "import androidx.compose.runtime.setValue\n"
+              "import androidx.compose.ui.Alignment\n"
+              "import androidx.compose.ui.Modifier\n"
+              "import androidx.compose.ui.unit.dp\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/MainActivity.kt",
+              "    override fun onCreate(savedInstanceState: Bundle?) {\n",
+              "    private var isAppUnlocked by mutableStateOf(false)\n"
+              "    private val appLockLauncher = registerForActivityResult(\n"
+              "        ActivityResultContracts.StartActivityForResult()\n"
+              "    ) { result ->\n"
+              "        if (result.resultCode == RESULT_OK) {\n"
+              "            isAppUnlocked = true\n"
+              "        }\n"
+              "    }\n\n"
+              "    private fun triggerDeviceCredentialUnlock() {\n"
+              "        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager\n"
+              "        if (km == null || !km.isDeviceSecure) {\n"
+              "            isAppUnlocked = true\n"
+              "            return\n"
+              "        }\n"
+              "        @Suppress(\"DEPRECATION\")\n"
+              "        val lockIntent: Intent? = km.createConfirmDeviceCredentialIntent(\n"
+              "            \"Root Manager Locked\",\n"
+              "            \"Authenticate to unlock Manager\"\n"
+              "        )\n"
+              "        if (lockIntent != null) appLockLauncher.launch(lockIntent) else isAppUnlocked = true\n"
+              "    }\n\n"
+              "    override fun onCreate(savedInstanceState: Bundle?) {\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/MainActivity.kt",
+              "            super.onCreate(savedInstanceState)\n",
+              "            super.onCreate(savedInstanceState)\n"
+              "            val kmInit = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager\n"
+              "            val prefs = getSharedPreferences(\"j2p_applock\", Context.MODE_PRIVATE)\n"
+              "            val needLock = prefs.getBoolean(\"enabled\", false) && (kmInit?.isDeviceSecure == true)\n"
+              "            isAppUnlocked = !needLock\n"
+              "            if (needLock) triggerDeviceCredentialUnlock()\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/MainActivity.kt",
+              "                KernelSUTheme {\n",
+              "                KernelSUTheme {\n"
+              "                    if (!isAppUnlocked) {\n"
+              "                        Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {\n"
+              "                            Column(\n"
+              "                                modifier = Modifier.fillMaxSize(),\n"
+              "                                horizontalAlignment = Alignment.CenterHorizontally,\n"
+              "                                verticalArrangement = Arrangement.Center,\n"
+              "                            ) {\n"
+              "                                Text(\"Manager Locked\", style = MaterialTheme.typography.headlineSmall)\n"
+              "                                Spacer(Modifier.height(12.dp))\n"
+              "                                Button(onClick = { triggerDeviceCredentialUnlock() }) {\n"
+              "                                    Text(\"Unlock\")\n"
+              "                                }\n"
+              "                            }\n"
+              "                        }\n"
+              "                    } else {\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/MainActivity.kt",
+              "                        else -> NavContainer(settingsViewModel, intentChannel)\n"
+              "                    }\n"
+              "                }\n",
+              "                        else -> NavContainer(settingsViewModel, intentChannel)\n"
+              "                    }\n"
+              "                    }\n"
+              "                }\n",
+          )
+
+          # 5. SettingsPage.kt: Stealth Kernel Switches (7..11), App Lock, SELinux Toggle, Backup/Restore, Boot Guard & Kernel/Module Scan
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/screen/main/SettingsPage.kt",
+              "import androidx.compose.material.icons.Icons\n",
+              "import android.app.KeyguardManager\n"
+              "import android.content.Context\n"
+              "import androidx.compose.foundation.rememberScrollState\n"
+              "import androidx.compose.foundation.verticalScroll\n"
+              "import androidx.compose.material.icons.Icons\n"
+              "import androidx.compose.material.icons.twotone.AdminPanelSettings\n"
+              "import androidx.compose.material.icons.twotone.LocalPolice\n"
+              "import androidx.compose.material.icons.twotone.Memory\n"
+              "import androidx.compose.material.icons.twotone.Restore\n"
+              "import androidx.compose.material.icons.twotone.VisibilityOff\n"
+              "import androidx.compose.material.icons.twotone.Warning\n"
+              "import androidx.compose.material3.AlertDialog\n"
+              "import androidx.compose.material3.TextButton\n"
+              "import org.bakasu.bakasu.data.shell.KsuCliRepository\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/screen/main/SettingsPage.kt",
+              "fun SettingsPage(",
+              "private fun runRootCapture(cli: KsuCliRepository, cmd: String): Pair<Boolean, String> {\n"
+              "    val res = cli.getRootShell(true).newJob().add(cmd).exec()\n"
+              "    val text = (res.out + res.err).joinToString(\"\\n\").trim()\n"
+              "    return res.isSuccess to text\n"
+              "}\n\n"
+              "private fun readKsuFeatureFlag(cli: KsuCliRepository, name: String, defaultVal: Boolean = true): Boolean {\n"
+              "    val (ok, txt) = runRootCapture(cli, \"/data/adb/ksud feature get $name 2>/dev/null\")\n"
+              "    if (!ok) return defaultVal\n"
+              "    return when {\n"
+              "        txt.contains(\"value: 0\") || txt.trim().endsWith(\": 0\") || txt.trim() == \"0\" -> false\n"
+              "        txt.contains(\"value: 1\") || txt.trim().endsWith(\": 1\") || txt.trim() == \"1\" -> true\n"
+              "        else -> defaultVal\n"
+              "    }\n"
+              "}\n\n"
+              "fun SettingsPage(",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/screen/main/SettingsPage.kt",
+              "        val context = LocalContext.current\n        val scope = rememberCoroutineScope()\n",
+              "        val context = LocalContext.current\n"
+              "        val scope = rememberCoroutineScope()\n"
+              "        val ksuCli = koinInject<KsuCliRepository>()\n"
+              "        val appLockPrefs = remember { context.getSharedPreferences(\"j2p_applock\", Context.MODE_PRIVATE) }\n"
+              "        var avcSpoofEnabled by remember { mutableStateOf(true) }\n"
+              "        var mountHideEnabled by remember { mutableStateOf(true) }\n"
+              "        var mapsHideEnabled by remember { mutableStateOf(true) }\n"
+              "        var hostsRedirectEnabled by remember { mutableStateOf(true) }\n"
+              "        var stealthVfsEnabled by remember { mutableStateOf(true) }\n"
+              "        var appLockEnabled by remember { mutableStateOf(appLockPrefs.getBoolean(\"enabled\", false)) }\n"
+              "        var selinuxStatus by remember { mutableStateOf(\"Checking...\") }\n"
+              "        var bootGuardStatus by remember { mutableStateOf(\"Checking...\") }\n"
+              "        var toolDialogTitle by remember { mutableStateOf<String?>(null) }\n"
+              "        var toolDialogBody by remember { mutableStateOf(\"\") }\n\n"
+              "        LaunchedEffect(Unit) {\n"
+              "            withContext(Dispatchers.IO) {\n"
+              "                avcSpoofEnabled = readKsuFeatureFlag(ksuCli, \"avc_spoof\", true)\n"
+              "                mountHideEnabled = readKsuFeatureFlag(ksuCli, \"mount_hide\", true)\n"
+              "                mapsHideEnabled = readKsuFeatureFlag(ksuCli, \"maps_hide\", true)\n"
+              "                hostsRedirectEnabled = readKsuFeatureFlag(ksuCli, \"hosts_redirect\", true)\n"
+              "                stealthVfsEnabled = readKsuFeatureFlag(ksuCli, \"stealth_vfs\", true)\n"
+              "                val (_, enf) = runRootCapture(ksuCli, \"getenforce 2>/dev/null\")\n"
+              "                selinuxStatus = enf.ifEmpty { \"Unknown\" }\n"
+              "                val (_, bg) = runRootCapture(ksuCli, \"if [ -f /data/adb/ksu/.bootloop_triggered ]; then printf 'Tripped (%s)' \\\"\\$(cat /data/adb/ksu/.bootloop_triggered)\\\"; else printf 'Healthy (%s/2)' \\\"\\$(cat /data/adb/ksu/.boot_count 2>/dev/null || echo 0)\\\"; fi\")\n"
+              "                bootGuardStatus = bg.ifEmpty { \"Healthy\" }\n"
+              "            }\n"
+              "        }\n\n"
+              "        if (toolDialogTitle != null) {\n"
+              "            AlertDialog(\n"
+              "                onDismissRequest = { toolDialogTitle = null },\n"
+              "                title = { Text(toolDialogTitle ?: \"\") },\n"
+              "                text = {\n"
+              "                    Column(modifier = Modifier.verticalScroll(rememberScrollState())) {\n"
+              "                        Text(toolDialogBody)\n"
+              "                    }\n"
+              "                },\n"
+              "                confirmButton = {\n"
+              "                    TextButton(onClick = { toolDialogTitle = null }) { Text(\"OK\") }\n"
+              "                },\n"
+              "            )\n"
+              "        }\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/screen/main/SettingsPage.kt",
+              "                            item {\n                                // 卸载模块开关\n",
+              "                            item {\n"
+              "                                SettingsSwitchWidget(\n"
+              "                                    icon = Icons.TwoTone.LocalPolice,\n"
+              "                                    title = \"AVC Denial Spoof\",\n"
+              "                                    description = \"Mask u:r:su:s0 labels in SELinux audit logs (Feature 7 / 10003)\",\n"
+              "                                    checked = avcSpoofEnabled,\n"
+              "                                    onCheckedChange = { checked ->\n"
+              "                                        avcSpoofEnabled = checked\n"
+              "                                        scope.launch(Dispatchers.IO) {\n"
+              "                                            ksuCli.execKsud(\"feature set avc_spoof ${if (checked) 1 else 0}\", true)\n"
+              "                                            ksuCli.execKsud(\"feature save\", true)\n"
+              "                                        }\n"
+              "                                    },\n"
+              "                                )\n"
+              "                            }\n"
+              "                            item {\n"
+              "                                SettingsSwitchWidget(\n"
+              "                                    icon = Icons.TwoTone.FolderOff,\n"
+              "                                    title = \"Kernel Mount Hide\",\n"
+              "                                    description = \"Hide KSU & overlay mounts from /proc/mounts and mountinfo\",\n"
+              "                                    checked = mountHideEnabled,\n"
+              "                                    onCheckedChange = { checked ->\n"
+              "                                        mountHideEnabled = checked\n"
+              "                                        scope.launch(Dispatchers.IO) {\n"
+              "                                            ksuCli.execKsud(\"feature set mount_hide ${if (checked) 1 else 0}\", true)\n"
+              "                                            ksuCli.execKsud(\"feature save\", true)\n"
+              "                                        }\n"
+              "                                    },\n"
+              "                                )\n"
+              "                            }\n"
+              "                            item {\n"
+              "                                SettingsSwitchWidget(\n"
+              "                                    icon = Icons.TwoTone.VisibilityOff,\n"
+              "                                    title = \"Kernel Maps Hide\",\n"
+              "                                    description = \"Hide /data/adb, Zygisk & RomCloak entries in /proc/*/maps & smaps\",\n"
+              "                                    checked = mapsHideEnabled,\n"
+              "                                    onCheckedChange = { checked ->\n"
+              "                                        mapsHideEnabled = checked\n"
+              "                                        scope.launch(Dispatchers.IO) {\n"
+              "                                            ksuCli.execKsud(\"feature set maps_hide ${if (checked) 1 else 0}\", true)\n"
+              "                                            ksuCli.execKsud(\"feature save\", true)\n"
+              "                                        }\n"
+              "                                    },\n"
+              "                                )\n"
+              "                            }\n"
+              "                            item {\n"
+              "                                SettingsSwitchWidget(\n"
+              "                                    icon = Icons.TwoTone.Security,\n"
+              "                                    title = \"Systemless Hosts Redirect\",\n"
+              "                                    description = \"Redirect /system/etc/hosts reads to /data/adb/hosts in kernel\",\n"
+              "                                    checked = hostsRedirectEnabled,\n"
+              "                                    onCheckedChange = { checked ->\n"
+              "                                        hostsRedirectEnabled = checked\n"
+              "                                        scope.launch(Dispatchers.IO) {\n"
+              "                                            ksuCli.execKsud(\"feature set hosts_redirect ${if (checked) 1 else 0}\", true)\n"
+              "                                            ksuCli.execKsud(\"feature save\", true)\n"
+              "                                        }\n"
+              "                                    },\n"
+              "                                )\n"
+              "                            }\n"
+              "                            item {\n"
+              "                                SettingsSwitchWidget(\n"
+              "                                    icon = Icons.TwoTone.VerifiedUser,\n"
+              "                                    title = \"Stealth VFS Filter\",\n"
+              "                                    description = \"Hide /data/adb, addon.d & lineage traces from unprivileged apps\",\n"
+              "                                    checked = stealthVfsEnabled,\n"
+              "                                    onCheckedChange = { checked ->\n"
+              "                                        stealthVfsEnabled = checked\n"
+              "                                        scope.launch(Dispatchers.IO) {\n"
+              "                                            ksuCli.execKsud(\"feature set stealth_vfs ${if (checked) 1 else 0}\", true)\n"
+              "                                            ksuCli.execKsud(\"feature save\", true)\n"
+              "                                        }\n"
+              "                                    },\n"
+              "                                )\n"
+              "                            }\n"
+              "                            item {\n                                // 卸载模块开关\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/screen/main/SettingsPage.kt",
+              "                        item {\n                            // 更多设置\n",
+              "                        item {\n"
+              "                            SettingsSwitchWidget(\n"
+              "                                icon = Icons.TwoTone.AdminPanelSettings,\n"
+              "                                title = \"App Lock (Device Credential)\",\n"
+              "                                description = \"Require screen PIN/pattern when opening Manager\",\n"
+              "                                checked = appLockEnabled,\n"
+              "                                onCheckedChange = { checked ->\n"
+              "                                    val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager\n"
+              "                                    if (checked && km?.isDeviceSecure != true) {\n"
+              "                                        Toast.makeText(context, \"Set a screen lock PIN/pattern first\", Toast.LENGTH_SHORT).show()\n"
+              "                                    } else {\n"
+              "                                        appLockEnabled = checked\n"
+              "                                        appLockPrefs.edit().putBoolean(\"enabled\", checked).apply()\n"
+              "                                    }\n"
+              "                                },\n"
+              "                            )\n"
+              "                        }\n"
+              "                        item {\n                            // 更多设置\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/screen/main/SettingsPage.kt",
+              "                        item(visible = homeState.systemStatus.lkmMode == true && !homeState.systemStatus.isLateLoadMode) {\n",
+              "                        item {\n"
+              "                            SettingsJumpPageWidget(\n"
+              "                                icon = Icons.TwoTone.Policy,\n"
+              "                                title = \"SELinux Mode Toggle\",\n"
+              "                                description = \"Current: $selinuxStatus (tap to switch)\",\n"
+              "                                onClick = {\n"
+              "                                    scope.launch(Dispatchers.IO) {\n"
+              "                                        val target = if (selinuxStatus.equals(\"Enforcing\", true)) \"0\" else \"1\"\n"
+              "                                        runRootCapture(ksuCli, \"setenforce $target\")\n"
+              "                                        val (_, enf) = runRootCapture(ksuCli, \"getenforce 2>/dev/null\")\n"
+              "                                        selinuxStatus = enf.ifEmpty { \"Unknown\" }\n"
+              "                                        withContext(Dispatchers.Main) {\n"
+              "                                            Toast.makeText(context, \"SELinux: $selinuxStatus\", Toast.LENGTH_SHORT).show()\n"
+              "                                        }\n"
+              "                                    }\n"
+              "                                },\n"
+              "                            )\n"
+              "                        }\n"
+              "                        item {\n"
+              "                            SettingsJumpPageWidget(\n"
+              "                                icon = Icons.TwoTone.Save,\n"
+              "                                title = \"Backup Allowlist & Modules\",\n"
+              "                                description = \"Archive /data/adb/{ksu,modules} to /sdcard/Download/bakasu-backup.tar.gz\",\n"
+              "                                onClick = {\n"
+              "                                    scope.launch(Dispatchers.IO) {\n"
+              "                                        val (ok, out) = runRootCapture(ksuCli, \"mkdir -p /sdcard/Download && tar -czf /sdcard/Download/bakasu-backup.tar.gz -C /data/adb ksu modules romcloak 2>&1 && ls -lh /sdcard/Download/bakasu-backup.tar.gz\")\n"
+              "                                        withContext(Dispatchers.Main) {\n"
+              "                                            toolDialogTitle = if (ok) \"Backup Saved\" else \"Backup Warning\"\n"
+              "                                            toolDialogBody = out.ifEmpty { \"Done\" }\n"
+              "                                        }\n"
+              "                                    }\n"
+              "                                },\n"
+              "                            )\n"
+              "                        }\n"
+              "                        item {\n"
+              "                            SettingsJumpPageWidget(\n"
+              "                                icon = Icons.TwoTone.Restore,\n"
+              "                                title = \"Restore Allowlist & Modules\",\n"
+              "                                description = \"Restore /sdcard/Download/bakasu-backup.tar.gz into /data/adb\",\n"
+              "                                onClick = {\n"
+              "                                    scope.launch(Dispatchers.IO) {\n"
+              "                                        val (ok, out) = runRootCapture(ksuCli, \"test -f /sdcard/Download/bakasu-backup.tar.gz && tar -xzf /sdcard/Download/bakasu-backup.tar.gz -C /data/adb && echo 'Restored! Reboot recommended.' || echo 'Backup file not found'\")\n"
+              "                                        withContext(Dispatchers.Main) {\n"
+              "                                            toolDialogTitle = if (ok) \"Restore Complete\" else \"Restore Failed\"\n"
+              "                                            toolDialogBody = out.ifEmpty { \"Done\" }\n"
+              "                                        }\n"
+              "                                    }\n"
+              "                                },\n"
+              "                            )\n"
+              "                        }\n"
+              "                        item {\n"
+              "                            SettingsJumpPageWidget(\n"
+              "                                icon = Icons.TwoTone.Warning,\n"
+              "                                title = \"Bootloop Guard & Reset\",\n"
+              "                                description = \"Status: $bootGuardStatus (tap to clear alert & counter)\",\n"
+              "                                onClick = {\n"
+              "                                    scope.launch(Dispatchers.IO) {\n"
+              "                                        val (_, out) = runRootCapture(ksuCli, \"rm -f /data/adb/ksu/.bootloop_triggered; echo 0 > /data/adb/ksu/.boot_count; ls -la /data/adb/modules/*/disable 2>/dev/null || echo 'No disabled modules'\")\n"
+              "                                        bootGuardStatus = \"Healthy (0/2)\"\n"
+              "                                        withContext(Dispatchers.Main) {\n"
+              "                                            toolDialogTitle = \"Bootloop Guard\"\n"
+              "                                            toolDialogBody = \"Counter & trigger cleared.\\n\\nDisabled modules:\\n$out\"\n"
+              "                                        }\n"
+              "                                    }\n"
+              "                                },\n"
+              "                            )\n"
+              "                        }\n"
+              "                        item {\n"
+              "                            SettingsJumpPageWidget(\n"
+              "                                icon = Icons.TwoTone.Memory,\n"
+              "                                title = \"Module Risk & Kernel Inspector\",\n"
+              "                                description = \"Scan /data/adb/modules risks and /proc/modules loaded LKMs\",\n"
+              "                                onClick = {\n"
+              "                                    scope.launch(Dispatchers.IO) {\n"
+              "                                        val scanCmd = \"echo '=== MODULE RISK SCAN ==='; find /data/adb/modules -mindepth 1 -maxdepth 1 -type d 2>/dev/null | while read -r m; do id=\\$(basename \\\"\\$m\\\"); r=''; [ -f \\\"\\$m/post-fs-data.sh\\\" ] && r=\\\"\\$r post-fs-data\\\"; [ -f \\\"\\$m/service.sh\\\" ] && r=\\\"\\$r service\\\"; [ -d \\\"\\$m/zygisk\\\" ] && r=\\\"\\$r zygisk\\\"; [ -f \\\"\\$m/disable\\\" ] && r=\\\"\\$r [disabled]\\\"; echo \\\"- \\$id: \\${r:-overlay/props}\\\"; done; echo ''; echo '=== /proc/modules ==='; (cat /proc/modules 2>/dev/null | head -n 40) || echo '(none / built-in)'\"\n"
+              "                                        val (_, out) = runRootCapture(ksuCli, scanCmd)\n"
+              "                                        withContext(Dispatchers.Main) {\n"
+              "                                            toolDialogTitle = \"Module Risk & Kernel LKMs\"\n"
+              "                                            toolDialogBody = out.ifEmpty { \"No modules found\" }\n"
+              "                                        }\n"
+              "                                    }\n"
+              "                                },\n"
+              "                            )\n"
+              "                        }\n"
+              "                        item {\n"
+              "                            SettingsJumpPageWidget(\n"
+              "                                icon = Icons.TwoTone.Security,\n"
+              "                                title = \"Install Embedded ReZygisk & Mountify\",\n"
+              "                                description = \"Extract & stage built-in ReZygisk + Mountify modules from Manager\",\n"
+              "                                onClick = {\n"
+              "                                    scope.launch(Dispatchers.IO) {\n"
+              "                                        val (ok, out) = runRootCapture(ksuCli, \"/data/adb/ksud module provision-embedded --force 2>&1\")\n"
+              "                                        withContext(Dispatchers.Main) {\n"
+              "                                            toolDialogTitle = if (ok) \"Modules Staged (Reboot Needed)\" else \"Provisioning Error\"\n"
+              "                                            toolDialogBody = out.ifEmpty { \"Staged ReZygisk & Mountify. Reboot to activate.\" }\n"
+              "                                        }\n"
+              "                                    }\n"
+              "                                },\n"
+              "                            )\n"
+              "                        }\n"
+              "                        item(visible = homeState.systemStatus.lkmMode == true && !homeState.systemStatus.isLateLoadMode) {\n",
+          )
+
+          print("All BakaSU userspace + Manager patches applied cleanly!")
+          PY
 
       - name: Setup Java 21
         uses: actions/setup-java@v4
@@ -88,6 +756,7 @@ jobs:
           "$NDK_CLANG" --target=aarch64-linux-gnu -c -nostdlib \
             -o userspace/ksud/.lkm_image_bootstrap.o \
             userspace/ksud/src/lkm_image_bootstrap.S
+          touch userspace/ksud/src/assets.rs
           (
             cd userspace/ksud
             cargo ndk b -P 26 -t armv7-linux-androideabi -r -Z build-std-features="optimize_for_size" -Z trim-paths
@@ -165,17 +834,59 @@ jobs:
             echo "SIGN_KEY_PASSWORD=$SIGN_KEY_PASSWORD"
           } >> "$GITHUB_ENV"
 
+          SPOOF_ENABLED="${{ github.event_name != 'workflow_dispatch' || inputs.spoof_manager }}"
+          SPOOF_APP_NAME="${{ inputs.spoof_app_name || 'System Config' }}"
+          if [ "$SPOOF_ENABLED" = "true" ]; then
+            SPOOF_PKG=$(python3 - <<'PY'
+          import secrets
+          words = [
+              "alpha", "amber", "atlas", "badge", "basin", "beacon", "breeze", "bridge",
+              "cedar", "chrome", "cinder", "civic", "clear", "clover", "cobalt", "comet",
+              "coral", "core", "crest", "delta", "drift", "ember", "fable", "falcon",
+              "field", "flame", "flint", "flora", "focus", "forge", "frost", "glide",
+              "grain", "grove", "haven", "hazel", "horizon", "index", "ivory", "jasper",
+              "keel", "lumen", "maple", "mesa", "metric", "mist", "model", "nexus",
+              "noble", "nova", "oasis", "olive", "onyx", "orbit", "panel", "pebble",
+              "petal", "pine", "pivot", "prism", "pulse", "quartz", "quest", "ridge",
+              "ripple", "river", "rover", "sable", "sage", "scale", "scope", "shade",
+              "shell", "shift", "signal", "slate", "solar", "spark", "spire", "steel",
+              "stone", "stream", "summit", "swift", "terra", "timber", "trace", "trail",
+              "trend", "umbra", "unity", "urban", "valve", "vapor", "vault", "vector",
+          ]
+          a = secrets.choice(words)
+          b = secrets.choice([w for w in words if w != a])
+          print(f"com.{a}.{b}")
+          PY
+            )
+            echo "SPOOF_PKG=$SPOOF_PKG" >> "$GITHUB_ENV"
+            echo "SPOOF_APP_NAME=$SPOOF_APP_NAME" >> "$GITHUB_ENV"
+          fi
+
           {
             echo "### BakaSU Manager (armeabi-v7a) Signature"
             echo "- \`KSU_EXPECTED_SIZE\`: \`$SIZE_HEX_KERN\` (\`ksud debug get-sign\`: \`$SIZE_HEX_KSUD\`, $SIZE_DEC bytes)"
             echo "- \`KSU_EXPECTED_HASH\`: \`$HASH\`"
+            if [ "$SPOOF_ENABLED" = "true" ]; then
+              echo "- \`Spoofed Package ID\`: \`$SPOOF_PKG\` (\`$SPOOF_APP_NAME\`)"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build Manager APK (release)
         working-directory: bakasu/manager
+        env:
+          SPOOF_ENABLED: ${{ github.event_name != 'workflow_dispatch' || inputs.spoof_manager }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleRelease -Pcommit="$(git rev-parse HEAD)"
+          GRADLE_ARGS=(-Pcommit="$(git rev-parse HEAD)")
+          if [ "$SPOOF_ENABLED" = "true" ] && [ -n "${SPOOF_PKG:-}" ]; then
+            GRADLE_ARGS+=(
+              "-PKSU_PACKAGE_NAME=${SPOOF_PKG}"
+              "-PKSU_NAME=${SPOOF_APP_NAME}"
+              "-PIS_SPOOFED_BUILD=true"
+            )
+            echo "Building spoofed Manager APK: package=${SPOOF_PKG} label=${SPOOF_APP_NAME}"
+          fi
+          ./gradlew assembleRelease "${GRADLE_ARGS[@]}"
           APK_DIR="app/build/outputs/apk/release"
           ls -la "$APK_DIR"
           if ls "$APK_DIR"/*armeabi-v7a*.apk >/dev/null 2>&1; then
@@ -204,6 +915,1445 @@ jobs:
         with:
           name: BakaSU-Manager-armeabi-v7a
           path: bakasu/dist/*.apk
+
+  build-romcloak:
+    name: Build RomCloak Zygisk Hook Module (armeabi-v7a)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_manager }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Android NDK r29
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r29
+
+      - name: Fetch official Zygisk API v4 header
+        run: |
+          rm -rf romcloak-build zygisk-sample
+          git clone --depth=1 https://github.com/topjohnwu/zygisk-module-sample.git zygisk-sample
+          mkdir -p romcloak-build/src romcloak-build/cls romcloak-build/dex romcloak-build/mod/zygisk
+          cp -f zygisk-sample/module/jni/zygisk.hpp romcloak-build/src/zygisk.hpp
+
+      - name: Build RomCloak Java bridge DEX + native armeabi-v7a Zygisk module
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          ANDROID_JAR=$(find "$SDK_ROOT/platforms" -maxdepth 2 -name android.jar | sort -V | tail -n 1)
+          D8_BIN=$(find "$SDK_ROOT/build-tools" -maxdepth 2 -name d8 | sort -V | tail -n 1)
+          test -f "$ANDROID_JAR"
+          test -x "$D8_BIN"
+
+          cat <<'JAVA' > romcloak-build/src/RomCloakBridge.java
+          import java.lang.reflect.Field;
+          import java.lang.reflect.InvocationHandler;
+          import java.lang.reflect.InvocationTargetException;
+          import java.lang.reflect.Method;
+          import java.lang.reflect.Proxy;
+          import java.util.ArrayList;
+          import java.util.Iterator;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.Map;
+
+          public final class RomCloakBridge {
+              private static boolean isLineageStr(String s) {
+                  if (s == null) return false;
+                  String low = s.toLowerCase(Locale.ROOT);
+                  return low.contains("lineage") || low.contains("cyanogen");
+              }
+
+              private static String extractName(Object item) {
+                  if (item == null) return null;
+                  if (item instanceof String) return (String) item;
+                  try {
+                      Field f = item.getClass().getField("name");
+                      Object v = f.get(item);
+                      if (v instanceof String) return (String) v;
+                  } catch (Throwable ignored) {}
+                  try {
+                      Field f = item.getClass().getField("packageName");
+                      Object v = f.get(item);
+                      if (v instanceof String) return (String) v;
+                  } catch (Throwable ignored) {}
+                  try {
+                      Method m = item.getClass().getMethod("getName");
+                      Object v = m.invoke(item);
+                      if (v instanceof String) return (String) v;
+                  } catch (Throwable ignored) {}
+                  return null;
+              }
+
+              private static void filterSliceList(Object sliceObj, Method getListMethod) {
+                  if (sliceObj == null || getListMethod == null) return;
+                  try {
+                      Object listObj = getListMethod.invoke(sliceObj);
+                      if (!(listObj instanceof List)) return;
+                      List<?> list = (List<?>) listObj;
+                      Iterator<?> it = list.iterator();
+                      while (it.hasNext()) {
+                          Object item = it.next();
+                          if (isLineageStr(extractName(item))) {
+                              it.remove();
+                          }
+                      }
+                  } catch (Throwable ignored) {}
+              }
+
+              public static void cleanCacheMap(Object mapObj) {
+                  if (!(mapObj instanceof Map)) return;
+                  try {
+                      Iterator<?> it = ((Map<?, ?>) mapObj).keySet().iterator();
+                      while (it.hasNext()) {
+                          Object k = it.next();
+                          if (k instanceof String && isLineageStr((String) k)) {
+                              it.remove();
+                          }
+                      }
+                  } catch (Throwable ignored) {}
+              }
+
+              public static Object wrapServiceManager(Class<?> iface, final Object orig) {
+                  if (iface == null || orig == null) return orig;
+                  return Proxy.newProxyInstance(
+                      iface.getClassLoader(),
+                      new Class<?>[]{ iface },
+                      new InvocationHandler() {
+                          @Override
+                          public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                              String name = method.getName();
+                              if (("getService".equals(name) || "checkService".equals(name))
+                                      && args != null && args.length > 0 && args[0] instanceof String
+                                      && isLineageStr((String) args[0])) {
+                                  return null;
+                              }
+                              Object ret;
+                              try {
+                                  ret = method.invoke(orig, args);
+                              } catch (InvocationTargetException e) {
+                                  throw e.getCause() != null ? e.getCause() : e;
+                              }
+                              if ("listServices".equals(name) && ret instanceof String[]) {
+                                  String[] arr = (String[]) ret;
+                                  ArrayList<String> out = new ArrayList<>(arr.length);
+                                  for (String s : arr) {
+                                      if (s != null && !isLineageStr(s)) {
+                                          out.add(s);
+                                      }
+                                  }
+                                  return out.toArray(new String[0]);
+                              }
+                              return ret;
+                          }
+                      }
+                  );
+              }
+
+              public static Object wrapPackageManager(Class<?> iface, final Object orig, final Method getListMethod) {
+                  if (iface == null || orig == null) return orig;
+                  try {
+                      if (getListMethod != null) getListMethod.setAccessible(true);
+                  } catch (Throwable ignored) {}
+                  return Proxy.newProxyInstance(
+                      iface.getClassLoader(),
+                      new Class<?>[]{ iface },
+                      new InvocationHandler() {
+                          @Override
+                          public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                              String name = method.getName();
+                              if ("hasSystemFeature".equals(name)
+                                      && args != null && args.length > 0 && args[0] instanceof String
+                                      && isLineageStr((String) args[0])) {
+                                  return Boolean.FALSE;
+                              }
+                              if (("getPermissionInfo".equals(name)
+                                      || "getPermissionGroupInfo".equals(name)
+                                      || "getPackageInfo".equals(name)
+                                      || "getApplicationInfo".equals(name))
+                                      && args != null && args.length > 0 && args[0] instanceof String
+                                      && isLineageStr((String) args[0])) {
+                                  return null;
+                              }
+                              Object ret;
+                              try {
+                                  ret = method.invoke(orig, args);
+                              } catch (InvocationTargetException e) {
+                                  throw e.getCause() != null ? e.getCause() : e;
+                              }
+                              if (ret == null) return null;
+                              if ("getSystemSharedLibraryNames".equals(name) && ret instanceof String[]) {
+                                  String[] arr = (String[]) ret;
+                                  ArrayList<String> out = new ArrayList<>(arr.length);
+                                  for (String s : arr) {
+                                      if (s != null && !isLineageStr(s)) {
+                                          out.add(s);
+                                      }
+                                  }
+                                  return out.toArray(new String[0]);
+                              }
+                              if ("getSystemAvailableFeatures".equals(name)
+                                      || "getAllPermissionGroups".equals(name)
+                                      || "queryPermissionsByGroup".equals(name)
+                                      || "getSharedLibraries".equals(name)
+                                      || "getInstalledPackages".equals(name)
+                                      || "getInstalledApplications".equals(name)) {
+                                  filterSliceList(ret, getListMethod);
+                              }
+                              return ret;
+                          }
+                      }
+                  );
+              }
+          }
+          JAVA
+
+          javac -cp "$ANDROID_JAR" -source 1.8 -target 1.8 -d romcloak-build/cls romcloak-build/src/RomCloakBridge.java
+          "$D8_BIN" --min-api 26 --output romcloak-build/dex romcloak-build/cls/*.class
+          test -f romcloak-build/dex/classes.dex
+
+          python3 - <<'PY'
+          import pathlib
+          data = pathlib.Path("romcloak-build/dex/classes.dex").read_bytes()
+          hex_bytes = ", ".join(f"0x{b:02x}" for b in data)
+          hdr = (
+              "#pragma once\n"
+              f"static const unsigned char g_bridge_dex[] = {{ {hex_bytes} }};\n"
+              f"static const unsigned int g_bridge_dex_len = {len(data)}u;\n"
+          )
+          pathlib.Path("romcloak-build/src/bridge_dex.h").write_text(hdr, encoding="utf-8")
+          print(f"Embedded classes.dex size={len(data)} bytes")
+          PY
+
+          cat <<'CPP' > romcloak-build/src/RomCloak.cpp
+          #define _GNU_SOURCE
+          #include <jni.h>
+          #include <dlfcn.h>
+          #include <link.h>
+          #include <elf.h>
+          #include <sys/mman.h>
+          #include <sys/stat.h>
+          #include <sys/sysmacros.h>
+          #include <sys/system_properties.h>
+          #include <sys/syscall.h>
+          #include <fcntl.h>
+          #include <unistd.h>
+          #include <dirent.h>
+          #include <mntent.h>
+          #include <pthread.h>
+          #include <android/dlext.h>
+          #include <android/log.h>
+          #include <cstdarg>
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <cstring>
+          #include <cctype>
+          #include <cerrno>
+
+          #include "zygisk.hpp"
+          #include "bridge_dex.h"
+
+          using zygisk::Api;
+          using zygisk::AppSpecializeArgs;
+          using zygisk::ServerSpecializeArgs;
+
+          static bool ci_contains(const char *hay, const char *needle) {
+              if (!hay || !needle || !*needle) return false;
+              size_t nlen = strlen(needle);
+              for (const char *p = hay; *p; ++p) {
+                  size_t i = 0;
+                  while (i < nlen && p[i] &&
+                         tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+                      i++;
+                  }
+                  if (i == nlen) return true;
+              }
+              return false;
+          }
+
+          static bool ends_with(const char *s, const char *suf) {
+              if (!s || !suf) return false;
+              size_t sl = strlen(s), tl = strlen(suf);
+              return sl >= tl && memcmp(s + sl - tl, suf, tl) == 0;
+          }
+
+          static bool starts_with(const char *s, const char *pre) {
+              if (!s || !pre) return false;
+              return strncmp(s, pre, strlen(pre)) == 0;
+          }
+
+          struct FakeProp {
+              const char *name;
+              const char *value;
+          };
+
+          static const FakeProp g_fake_props[] = {
+              {"ro.boot.verifiedbootstate", "green"},
+              {"ro.boot.flash.locked", "1"},
+              {"ro.boot.vbmeta.device_state", "locked"},
+              {"ro.boot.veritymode", "enforcing"},
+              {"ro.boot.vbmeta.avb_version", "1.0"},
+              {"ro.boot.vbmeta.hash_alg", "sha256"},
+              {"ro.boot.vbmeta.size", "4096"},
+              {"ro.boot.vbmeta.digest", "9f4c2b8e17a304d5629a8f103c7e5d9a12b48c607f31e9a452d8b6c301e74a59"},
+              {"ro.boot.vbmeta.invalidate_on_error", "yes"},
+              {"ro.boot.bootkey", "4e81a5d290c3f7126b40e8d519a37c042b6f8d1e539a7c204b81f6e39d025a71"},
+              {"ro.boot.warranty_bit", "0"},
+              {"ro.warranty_bit", "0"},
+              {"ro.vendor.boot.warranty_bit", "0"},
+              {"ro.vendor.warranty_bit", "0"},
+              {"ro.is_ever_orange", "0"},
+              {"ro.secureboot.lockstate", "locked"},
+              {"ro.secure", "1"},
+              {"ro.debuggable", "0"},
+              {"ro.adb.secure", "1"},
+              {"ro.build.tags", "release-keys"},
+              {"ro.build.type", "user"},
+              {"ro.system.build.tags", "release-keys"},
+              {"ro.system.build.type", "user"},
+              {"ro.vendor.build.tags", "release-keys"},
+              {"ro.vendor.build.type", "user"},
+              {"ro.odm.build.tags", "release-keys"},
+              {"ro.odm.build.type", "user"},
+          };
+
+          static bool is_hidden_prop(const char *name) {
+              if (!name) return false;
+              return starts_with(name, "ro.lineage.") ||
+                     starts_with(name, "ro.cm.") ||
+                     starts_with(name, "persist.lineage.") ||
+                     starts_with(name, "lineage.") ||
+                     strcmp(name, "ro.modversion") == 0 ||
+                     strcmp(name, "ro.romversion") == 0;
+          }
+
+          static const FakeProp *find_fake_prop(const char *name) {
+              if (!name) return nullptr;
+              for (const auto &fp : g_fake_props) {
+                  if (strcmp(name, fp.name) == 0) return &fp;
+              }
+              return nullptr;
+          }
+
+          static bool is_fake_pi(const prop_info *pi) {
+              const auto *p = reinterpret_cast<const FakeProp *>(pi);
+              return p >= g_fake_props && p < g_fake_props + (sizeof(g_fake_props) / sizeof(g_fake_props[0]));
+          }
+
+          static void sanitize_prop_value(const char *name, const char *in, char *out, size_t outsz) {
+              if (!out || outsz == 0) return;
+              if (!in) { out[0] = '\0'; return; }
+              if (is_hidden_prop(name)) { out[0] = '\0'; return; }
+              if (const FakeProp *fp = find_fake_prop(name)) {
+                  strlcpy(out, fp->value, outsz);
+                  return;
+              }
+              strlcpy(out, in, outsz);
+              char *tk;
+              while ((tk = strstr(out, "test-keys")) != nullptr) {
+                  if (strlen(out) + 4 < outsz) {
+                      memmove(tk + 12, tk + 9, strlen(tk + 9) + 1);
+                      memcpy(tk, "release-keys", 12);
+                  } else break;
+              }
+              if (strstr(out, "lineage") != nullptr && ci_contains(name, "build.description")) {
+                  strlcpy(out, "grandppltedx-user 11 RQ3A.211001.001 G532DXU1ASA5 release-keys", outsz);
+              } else if (strstr(out, "lineage") != nullptr && ci_contains(name, "fingerprint")) {
+                  strlcpy(out, "samsung/grandppltedx/grandpplte:11/RQ3A.211001.001/G532DXU1ASA5:user/release-keys", outsz);
+              }
+          }
+
+          static bool is_hidden_path(const char *path) {
+              if (!path || !*path) return false;
+              if (starts_with(path, "/data/adb") && (path[9] == '\0' || path[9] == '/')) return true;
+              if (starts_with(path, "/system/addon.d") && (path[15] == '\0' || path[15] == '/')) return true;
+              if (ci_contains(path, "/etc/selinux/") && ends_with(path, ".cil")) return true;
+              if (ci_contains(path, "/etc/init/") && ci_contains(path, "lineage")) return true;
+              if (starts_with(path, "/init.lineage")) return true;
+              if (ci_contains(path, "/etc/permissions/") && ci_contains(path, "lineage")) return true;
+              if (ci_contains(path, "/framework/") && ci_contains(path, "lineage")) return true;
+              if (ci_contains(path, "org.lineageos.")) return true;
+              if (strcmp(path, "/system/bin/su") == 0 || strcmp(path, "/sbin/su") == 0 ||
+                  strcmp(path, "/vendor/bin/su") == 0 || strcmp(path, "/system/xbin/su") == 0) return true;
+              return false;
+          }
+
+          static bool is_filtered_proc_file(const char *path) {
+              if (!path) return false;
+              if (strncmp(path, "/proc/", 6) != 0) return false;
+              return ends_with(path, "/maps") || ends_with(path, "/smaps") ||
+                     ends_with(path, "/mounts") || ends_with(path, "/mountinfo");
+          }
+
+          static bool should_drop_proc_line(const char *line) {
+              return ci_contains(line, "org.lineageos.") ||
+                     ci_contains(line, "romcloak") ||
+                     ci_contains(line, "zygisk") ||
+                     ci_contains(line, "mountify") ||
+                     ci_contains(line, "/system/addon.d") ||
+                     ci_contains(line, "lineage_") ||
+                     ci_contains(line, "/data/adb");
+          }
+
+          static int make_filtered_memfd(int real_fd) {
+          #ifdef __NR_memfd_create
+              int mfd = (int)syscall(__NR_memfd_create, "jit-cache", 1U);
+          #else
+              int mfd = (int)syscall(385, "jit-cache", 1U);
+          #endif
+              if (mfd < 0) return real_fd;
+              FILE *rf = fdopen(dup(real_fd), "r");
+              if (!rf) {
+                  close(mfd);
+                  return real_fd;
+              }
+              char line[1024];
+              while (fgets(line, sizeof(line), rf) != nullptr) {
+                  if (!should_drop_proc_line(line)) {
+                      size_t l = strlen(line);
+                      if (write(mfd, line, l) < 0) break;
+                  }
+              }
+              fclose(rf);
+              close(real_fd);
+              lseek(mfd, 0, SEEK_SET);
+              return mfd;
+          }
+
+          enum DirMask : uint8_t {
+              DIR_NONE = 0,
+              DIR_SELINUX = 1,
+              DIR_LINEAGE = 2,
+              DIR_SYS = 4,
+              DIR_DATA = 8
+          };
+
+          struct DirTag { DIR *d; uint8_t mask; };
+          static pthread_mutex_t g_dir_lock = PTHREAD_MUTEX_INITIALIZER;
+          static DirTag g_dir_tags[64];
+
+          static uint8_t classify_dir(const char *path) {
+              if (!path) return DIR_NONE;
+              if (ends_with(path, "/etc/selinux")) return DIR_SELINUX;
+              if (ends_with(path, "/etc/init") || ends_with(path, "/etc/permissions") || ends_with(path, "/framework"))
+                  return DIR_LINEAGE;
+              if (strcmp(path, "/system") == 0) return DIR_SYS;
+              if (strcmp(path, "/data") == 0) return DIR_DATA;
+              if (strcmp(path, "/") == 0) return DIR_LINEAGE;
+              return DIR_NONE;
+          }
+
+          static void tag_dir(DIR *d, uint8_t mask) {
+              if (!d || mask == DIR_NONE) return;
+              pthread_mutex_lock(&g_dir_lock);
+              for (auto &t : g_dir_tags) {
+                  if (t.d == nullptr || t.d == d) { t.d = d; t.mask = mask; break; }
+              }
+              pthread_mutex_unlock(&g_dir_lock);
+          }
+
+          static uint8_t get_dir_tag(DIR *d) {
+              uint8_t m = DIR_NONE;
+              pthread_mutex_lock(&g_dir_lock);
+              for (const auto &t : g_dir_tags) {
+                  if (t.d == d) { m = t.mask; break; }
+              }
+              pthread_mutex_unlock(&g_dir_lock);
+              return m;
+          }
+
+          static void untag_dir(DIR *d) {
+              pthread_mutex_lock(&g_dir_lock);
+              for (auto &t : g_dir_tags) {
+                  if (t.d == d) { t.d = nullptr; t.mask = DIR_NONE; }
+              }
+              pthread_mutex_unlock(&g_dir_lock);
+          }
+
+          static bool should_skip_dirent(uint8_t mask, const char *dname) {
+              if (!mask || !dname) return false;
+              if ((mask & DIR_SELINUX) && ends_with(dname, ".cil")) return true;
+              if ((mask & DIR_LINEAGE) && (ci_contains(dname, "lineage") || ci_contains(dname, "org.lineageos."))) return true;
+              if ((mask & DIR_SYS) && strcmp(dname, "addon.d") == 0) return true;
+              if ((mask & DIR_DATA) && strcmp(dname, "adb") == 0) return true;
+              return false;
+          }
+
+          // Original pointers (pre-populated via RTLD_DEFAULT fallback)
+          static int (*orig_prop_get)(const char *, char *) = nullptr;
+          static const prop_info *(*orig_prop_find)(const char *) = nullptr;
+          static int (*orig_prop_read)(const prop_info *, char *, char *) = nullptr;
+          static void (*orig_prop_read_cb)(const prop_info *, void (*)(void *, const char *, const char *, uint32_t), void *) = nullptr;
+          static int (*orig_prop_foreach)(void (*)(const prop_info *, void *), void *) = nullptr;
+
+          static int (*orig_open)(const char *, int, ...) = nullptr;
+          static int (*orig_open64)(const char *, int, ...) = nullptr;
+          static int (*orig_openat)(int, const char *, int, ...) = nullptr;
+          static int (*orig_openat64)(int, const char *, int, ...) = nullptr;
+          static int (*orig___openat)(int, const char *, int, mode_t) = nullptr;
+          static FILE *(*orig_fopen)(const char *, const char *) = nullptr;
+          static FILE *(*orig_fopen64)(const char *, const char *) = nullptr;
+          static int (*orig_stat)(const char *, void *) = nullptr;
+          static int (*orig_stat64)(const char *, void *) = nullptr;
+          static int (*orig_lstat)(const char *, void *) = nullptr;
+          static int (*orig_lstat64)(const char *, void *) = nullptr;
+          static int (*orig_fstatat)(int, const char *, void *, int) = nullptr;
+          static int (*orig_fstatat64)(int, const char *, void *, int) = nullptr;
+          static int (*orig_access)(const char *, int) = nullptr;
+          static int (*orig_faccessat)(int, const char *, int, int) = nullptr;
+          static DIR *(*orig_opendir)(const char *) = nullptr;
+          static DIR *(*orig_fdopendir)(int) = nullptr;
+          static struct dirent *(*orig_readdir)(DIR *) = nullptr;
+          static struct dirent64 *(*orig_readdir64)(DIR *) = nullptr;
+          static int (*orig_closedir)(DIR *) = nullptr;
+          static struct mntent *(*orig_getmntent)(FILE *) = nullptr;
+          static struct mntent *(*orig_getmntent_r)(FILE *, struct mntent *, char *, int) = nullptr;
+          static void *(*orig_dlopen)(const char *, int) = nullptr;
+          static void *(*orig_android_dlopen_ext)(const char *, int, const android_dlextinfo *) = nullptr;
+
+          static int my_prop_get(const char *name, char *value) {
+              if (is_hidden_prop(name)) {
+                  if (value) value[0] = '\0';
+                  return 0;
+              }
+              if (const FakeProp *fp = find_fake_prop(name)) {
+                  if (value) strlcpy(value, fp->value, PROP_VALUE_MAX);
+                  return (int)strlen(fp->value);
+              }
+              int r = orig_prop_get ? orig_prop_get(name, value) : 0;
+              if (r > 0 && value) {
+                  char tmp[PROP_VALUE_MAX];
+                  sanitize_prop_value(name, value, tmp, sizeof(tmp));
+                  strlcpy(value, tmp, PROP_VALUE_MAX);
+                  return (int)strlen(tmp);
+              }
+              return r;
+          }
+
+          static const prop_info *my_prop_find(const char *name) {
+              if (is_hidden_prop(name)) return nullptr;
+              if (const FakeProp *fp = find_fake_prop(name)) {
+                  return reinterpret_cast<const prop_info *>(fp);
+              }
+              return orig_prop_find ? orig_prop_find(name) : nullptr;
+          }
+
+          static int my_prop_read(const prop_info *pi, char *name, char *value) {
+              if (is_fake_pi(pi)) {
+                  const auto *fp = reinterpret_cast<const FakeProp *>(pi);
+                  if (name) strlcpy(name, fp->name, PROP_NAME_MAX);
+                  if (value) strlcpy(value, fp->value, PROP_VALUE_MAX);
+                  return (int)strlen(fp->value);
+              }
+              char nbuf[PROP_NAME_MAX] = {0};
+              int r = orig_prop_read ? orig_prop_read(pi, name ? name : nbuf, value) : 0;
+              const char *pname = name ? name : nbuf;
+              if (value && r > 0) {
+                  char vtmp[PROP_VALUE_MAX];
+                  sanitize_prop_value(pname, value, vtmp, sizeof(vtmp));
+                  strlcpy(value, vtmp, PROP_VALUE_MAX);
+                  r = (int)strlen(vtmp);
+              }
+              return r;
+          }
+
+          struct PropCbWrap {
+              void (*cb)(void *, const char *, const char *, uint32_t);
+              void *cookie;
+          };
+
+          static void prop_cb_trampoline(void *ctx, const char *name, const char *value, uint32_t serial) {
+              auto *w = static_cast<PropCbWrap *>(ctx);
+              char clean[PROP_VALUE_MAX];
+              sanitize_prop_value(name, value, clean, sizeof(clean));
+              w->cb(w->cookie, name, clean, serial);
+          }
+
+          static void my_prop_read_cb(const prop_info *pi, void (*cb)(void *, const char *, const char *, uint32_t), void *cookie) {
+              if (!cb) return;
+              if (is_fake_pi(pi)) {
+                  const auto *fp = reinterpret_cast<const FakeProp *>(pi);
+                  cb(cookie, fp->name, fp->value, 1);
+                  return;
+              }
+              if (!orig_prop_read_cb) return;
+              PropCbWrap w{cb, cookie};
+              orig_prop_read_cb(pi, prop_cb_trampoline, &w);
+          }
+
+          static thread_local void (*tls_fe_cb)(const prop_info *, void *) = nullptr;
+          static thread_local void *tls_fe_cookie = nullptr;
+
+          static void prop_inspect_name_cb(void *ctx, const char *name, const char *, uint32_t) {
+              char *out = static_cast<char *>(ctx);
+              if (name) strlcpy(out, name, PROP_NAME_MAX);
+          }
+
+          static void prop_fe_trampoline(const prop_info *pi, void *) {
+              if (!tls_fe_cb) return;
+              char pname[PROP_NAME_MAX] = {0};
+              if (orig_prop_read_cb) {
+                  orig_prop_read_cb(pi, prop_inspect_name_cb, pname);
+              }
+              if (is_hidden_prop(pname)) return;
+              if (find_fake_prop(pname)) return; // emit fake value consistently below
+              tls_fe_cb(pi, tls_fe_cookie);
+          }
+
+          static int my_prop_foreach(void (*cb)(const prop_info *, void *), void *cookie) {
+              if (!orig_prop_foreach || !cb) return -1;
+              auto prev_cb = tls_fe_cb;
+              auto prev_cookie = tls_fe_cookie;
+              tls_fe_cb = cb;
+              tls_fe_cookie = cookie;
+              int r = orig_prop_foreach(prop_fe_trampoline, nullptr);
+              tls_fe_cb = prev_cb;
+              tls_fe_cookie = prev_cookie;
+              for (const auto &fp : g_fake_props) {
+                  cb(reinterpret_cast<const prop_info *>(&fp), cookie);
+              }
+              return r;
+          }
+
+          static int my_open(const char *path, int flags, ...) {
+              mode_t mode = 0;
+              if (flags & O_CREAT) {
+                  va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, int); va_end(ap);
+              }
+              if (is_hidden_path(path)) { errno = ENOENT; return -1; }
+              int fd = (flags & O_CREAT) ? orig_open(path, flags, mode) : orig_open(path, flags);
+              if (fd >= 0 && is_filtered_proc_file(path)) return make_filtered_memfd(fd);
+              return fd;
+          }
+
+          static int my_open64(const char *path, int flags, ...) {
+              mode_t mode = 0;
+              if (flags & O_CREAT) {
+                  va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, int); va_end(ap);
+              }
+              if (is_hidden_path(path)) { errno = ENOENT; return -1; }
+              int fd = (flags & O_CREAT) ? orig_open64(path, flags, mode) : orig_open64(path, flags);
+              if (fd >= 0 && is_filtered_proc_file(path)) return make_filtered_memfd(fd);
+              return fd;
+          }
+
+          static int my_openat(int dfd, const char *path, int flags, ...) {
+              mode_t mode = 0;
+              if (flags & O_CREAT) {
+                  va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, int); va_end(ap);
+              }
+              if (is_hidden_path(path)) { errno = ENOENT; return -1; }
+              int fd = (flags & O_CREAT) ? orig_openat(dfd, path, flags, mode) : orig_openat(dfd, path, flags);
+              if (fd >= 0 && is_filtered_proc_file(path)) return make_filtered_memfd(fd);
+              return fd;
+          }
+
+          static int my_openat64(int dfd, const char *path, int flags, ...) {
+              mode_t mode = 0;
+              if (flags & O_CREAT) {
+                  va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, int); va_end(ap);
+              }
+              if (is_hidden_path(path)) { errno = ENOENT; return -1; }
+              int fd = (flags & O_CREAT) ? orig_openat64(dfd, path, flags, mode) : orig_openat64(dfd, path, flags);
+              if (fd >= 0 && is_filtered_proc_file(path)) return make_filtered_memfd(fd);
+              return fd;
+          }
+
+          static int my___openat(int dfd, const char *path, int flags, mode_t mode) {
+              if (is_hidden_path(path)) { errno = ENOENT; return -1; }
+              int fd = orig___openat(dfd, path, flags, mode);
+              if (fd >= 0 && is_filtered_proc_file(path)) return make_filtered_memfd(fd);
+              return fd;
+          }
+
+          static FILE *my_fopen(const char *path, const char *mode) {
+              if (is_hidden_path(path)) { errno = ENOENT; return nullptr; }
+              if (is_filtered_proc_file(path)) {
+                  int fd = orig_openat(AT_FDCWD, path, O_RDONLY | O_CLOEXEC);
+                  if (fd >= 0) {
+                      int mfd = make_filtered_memfd(fd);
+                      return fdopen(mfd, mode ? mode : "r");
+                  }
+              }
+              return orig_fopen(path, mode);
+          }
+
+          static FILE *my_fopen64(const char *path, const char *mode) {
+              if (is_hidden_path(path)) { errno = ENOENT; return nullptr; }
+              if (is_filtered_proc_file(path)) {
+                  int fd = orig_openat(AT_FDCWD, path, O_RDONLY | O_CLOEXEC);
+                  if (fd >= 0) {
+                      int mfd = make_filtered_memfd(fd);
+                      return fdopen(mfd, mode ? mode : "r");
+                  }
+              }
+              return orig_fopen64(path, mode);
+          }
+
+          static int my_stat(const char *p, void *st) { if (is_hidden_path(p)) { errno = ENOENT; return -1; } return orig_stat(p, st); }
+          static int my_stat64(const char *p, void *st) { if (is_hidden_path(p)) { errno = ENOENT; return -1; } return orig_stat64(p, st); }
+          static int my_lstat(const char *p, void *st) { if (is_hidden_path(p)) { errno = ENOENT; return -1; } return orig_lstat(p, st); }
+          static int my_lstat64(const char *p, void *st) { if (is_hidden_path(p)) { errno = ENOENT; return -1; } return orig_lstat64(p, st); }
+          static int my_fstatat(int dfd, const char *p, void *st, int f) { if (is_hidden_path(p)) { errno = ENOENT; return -1; } return orig_fstatat(dfd, p, st, f); }
+          static int my_fstatat64(int dfd, const char *p, void *st, int f) { if (is_hidden_path(p)) { errno = ENOENT; return -1; } return orig_fstatat64(dfd, p, st, f); }
+          static int my_access(const char *p, int m) { if (is_hidden_path(p)) { errno = ENOENT; return -1; } return orig_access(p, m); }
+          static int my_faccessat(int dfd, const char *p, int m, int f) { if (is_hidden_path(p)) { errno = ENOENT; return -1; } return orig_faccessat(dfd, p, m, f); }
+
+          static DIR *my_opendir(const char *path) {
+              if (is_hidden_path(path)) { errno = ENOENT; return nullptr; }
+              DIR *d = orig_opendir(path);
+              tag_dir(d, classify_dir(path));
+              return d;
+          }
+
+          static DIR *my_fdopendir(int fd) {
+              char lnk[64], pbuf[512] = {0};
+              snprintf(lnk, sizeof(lnk), "/proc/self/fd/%d", fd);
+              ssize_t n = readlink(lnk, pbuf, sizeof(pbuf) - 1);
+              if (n > 0) pbuf[n] = '\0';
+              DIR *d = orig_fdopendir(fd);
+              if (n > 0) tag_dir(d, classify_dir(pbuf));
+              return d;
+          }
+
+          static struct dirent *my_readdir(DIR *d) {
+              uint8_t m = get_dir_tag(d);
+              struct dirent *ent;
+              while ((ent = orig_readdir(d)) != nullptr) {
+                  if (!m || !should_skip_dirent(m, ent->d_name)) return ent;
+              }
+              return nullptr;
+          }
+
+          static struct dirent64 *my_readdir64(DIR *d) {
+              uint8_t m = get_dir_tag(d);
+              struct dirent64 *ent;
+              while ((ent = orig_readdir64(d)) != nullptr) {
+                  if (!m || !should_skip_dirent(m, ent->d_name)) return ent;
+              }
+              return nullptr;
+          }
+
+          static int my_closedir(DIR *d) {
+              untag_dir(d);
+              return orig_closedir(d);
+          }
+
+          static bool is_hidden_mntent(const struct mntent *ent) {
+              if (!ent) return false;
+              if (ent->mnt_fsname &&
+                  (strcmp(ent->mnt_fsname, "KSU") == 0 || ci_contains(ent->mnt_fsname, "/data/adb") ||
+                   ci_contains(ent->mnt_fsname, "magisk") || ci_contains(ent->mnt_fsname, "mountify")))
+                  return true;
+              if (ent->mnt_dir &&
+                  (ci_contains(ent->mnt_dir, "/data/adb") || ci_contains(ent->mnt_dir, "/system/addon.d")))
+                  return true;
+              if (ent->mnt_type && strcmp(ent->mnt_type, "overlay") == 0)
+                  return true;
+              if (ent->mnt_opts && ci_contains(ent->mnt_opts, "/data/adb"))
+                  return true;
+              return false;
+          }
+
+          static struct mntent *my_getmntent(FILE *fp) {
+              if (!orig_getmntent) return nullptr;
+              struct mntent *ent;
+              while ((ent = orig_getmntent(fp)) != nullptr) {
+                  if (!is_hidden_mntent(ent)) return ent;
+                  if (ent->mnt_fsname) memset(ent->mnt_fsname, 0, strlen(ent->mnt_fsname));
+                  if (ent->mnt_dir) memset(ent->mnt_dir, 0, strlen(ent->mnt_dir));
+              }
+              return nullptr;
+          }
+
+          static struct mntent *my_getmntent_r(FILE *fp, struct mntent *ret, char *buf, int buflen) {
+              if (!orig_getmntent_r) return nullptr;
+              struct mntent *ent;
+              while ((ent = orig_getmntent_r(fp, ret, buf, buflen)) != nullptr) {
+                  if (!is_hidden_mntent(ent)) return ent;
+              }
+              if (buf && buflen > 0) memset(buf, 0, (size_t)(buflen < 1024 ? buflen : 1024));
+              return nullptr;
+          }
+
+          struct HookSym { const char *name; void *fn; void **orig; };
+          static const HookSym g_hooks[] = {
+              {"__system_property_get", reinterpret_cast<void *>(my_prop_get), reinterpret_cast<void **>(&orig_prop_get)},
+              {"__system_property_find", reinterpret_cast<void *>(my_prop_find), reinterpret_cast<void **>(&orig_prop_find)},
+              {"__system_property_read", reinterpret_cast<void *>(my_prop_read), reinterpret_cast<void **>(&orig_prop_read)},
+              {"__system_property_read_callback", reinterpret_cast<void *>(my_prop_read_cb), reinterpret_cast<void **>(&orig_prop_read_cb)},
+              {"__system_property_foreach", reinterpret_cast<void *>(my_prop_foreach), reinterpret_cast<void **>(&orig_prop_foreach)},
+              {"open", reinterpret_cast<void *>(my_open), reinterpret_cast<void **>(&orig_open)},
+              {"open64", reinterpret_cast<void *>(my_open64), reinterpret_cast<void **>(&orig_open64)},
+              {"openat", reinterpret_cast<void *>(my_openat), reinterpret_cast<void **>(&orig_openat)},
+              {"openat64", reinterpret_cast<void *>(my_openat64), reinterpret_cast<void **>(&orig_openat64)},
+              {"__openat", reinterpret_cast<void *>(my___openat), reinterpret_cast<void **>(&orig___openat)},
+              {"fopen", reinterpret_cast<void *>(my_fopen), reinterpret_cast<void **>(&orig_fopen)},
+              {"fopen64", reinterpret_cast<void *>(my_fopen64), reinterpret_cast<void **>(&orig_fopen64)},
+              {"stat", reinterpret_cast<void *>(my_stat), reinterpret_cast<void **>(&orig_stat)},
+              {"stat64", reinterpret_cast<void *>(my_stat64), reinterpret_cast<void **>(&orig_stat64)},
+              {"lstat", reinterpret_cast<void *>(my_lstat), reinterpret_cast<void **>(&orig_lstat)},
+              {"lstat64", reinterpret_cast<void *>(my_lstat64), reinterpret_cast<void **>(&orig_lstat64)},
+              {"fstatat", reinterpret_cast<void *>(my_fstatat), reinterpret_cast<void **>(&orig_fstatat)},
+              {"fstatat64", reinterpret_cast<void *>(my_fstatat64), reinterpret_cast<void **>(&orig_fstatat64)},
+              {"access", reinterpret_cast<void *>(my_access), reinterpret_cast<void **>(&orig_access)},
+              {"faccessat", reinterpret_cast<void *>(my_faccessat), reinterpret_cast<void **>(&orig_faccessat)},
+              {"opendir", reinterpret_cast<void *>(my_opendir), reinterpret_cast<void **>(&orig_opendir)},
+              {"fdopendir", reinterpret_cast<void *>(my_fdopendir), reinterpret_cast<void **>(&orig_fdopendir)},
+              {"readdir", reinterpret_cast<void *>(my_readdir), reinterpret_cast<void **>(&orig_readdir)},
+              {"readdir64", reinterpret_cast<void *>(my_readdir64), reinterpret_cast<void **>(&orig_readdir64)},
+              {"closedir", reinterpret_cast<void *>(my_closedir), reinterpret_cast<void **>(&orig_closedir)},
+              {"getmntent", reinterpret_cast<void *>(my_getmntent), reinterpret_cast<void **>(&orig_getmntent)},
+              {"getmntent_r", reinterpret_cast<void *>(my_getmntent_r), reinterpret_cast<void **>(&orig_getmntent_r)},
+          };
+
+          static const HookSym *find_hook_sym(const char *s) {
+              if (!s) return nullptr;
+              for (const auto &h : g_hooks) {
+                  if (strcmp(s, h.name) == 0) return &h;
+              }
+              return nullptr;
+          }
+
+          static pthread_mutex_t g_elf_lock = PTHREAD_MUTEX_INITIALIZER;
+          static uintptr_t g_patched_elfs[256];
+          static size_t g_patched_elf_cnt = 0;
+
+          static int dl_patch_cb(struct dl_phdr_info *info, size_t, void *) {
+              if (!info || !info->dlpi_name || !*info->dlpi_name) return 0;
+              // Patch dynamically loaded app libraries (skipping OS libs / ART / Bionic)
+              if (starts_with(info->dlpi_name, "/system/") ||
+                  starts_with(info->dlpi_name, "/vendor/") ||
+                  starts_with(info->dlpi_name, "/product/") ||
+                  starts_with(info->dlpi_name, "/system_ext/") ||
+                  starts_with(info->dlpi_name, "/apex/") ||
+                  ci_contains(info->dlpi_name, "romcloak") ||
+                  strstr(info->dlpi_name, "linker") != nullptr) {
+                  return 0;
+              }
+
+              pthread_mutex_lock(&g_elf_lock);
+              for (size_t i = 0; i < g_patched_elf_cnt; i++) {
+                  if (g_patched_elfs[i] == (uintptr_t)info->dlpi_addr) {
+                      pthread_mutex_unlock(&g_elf_lock);
+                      return 0;
+                  }
+              }
+              if (g_patched_elf_cnt < 256) g_patched_elfs[g_patched_elf_cnt++] = (uintptr_t)info->dlpi_addr;
+              pthread_mutex_unlock(&g_elf_lock);
+
+              const Elf32_Dyn *dyn = nullptr;
+              uintptr_t relro_start = 0, relro_end = 0;
+              for (int i = 0; i < info->dlpi_phnum; i++) {
+                  const Elf32_Phdr &ph = info->dlpi_phdr[i];
+                  if (ph.p_type == PT_DYNAMIC) {
+                      dyn = reinterpret_cast<const Elf32_Dyn *>(info->dlpi_addr + ph.p_vaddr);
+                  } else if (ph.p_type == PT_GNU_RELRO) {
+                      relro_start = info->dlpi_addr + ph.p_vaddr;
+                      relro_end = relro_start + ph.p_memsz;
+                  }
+              }
+              if (!dyn) return 0;
+
+              auto dyn_ptr = [&](Elf32_Addr ptr) -> uintptr_t {
+                  if (!ptr) return 0;
+                  return (ptr < info->dlpi_addr) ? (info->dlpi_addr + ptr) : (uintptr_t)ptr;
+              };
+              const Elf32_Sym *symtab = nullptr;
+              const char *strtab = nullptr;
+              const Elf32_Rel *jmprel = nullptr;
+              size_t pltrelsz = 0;
+              const Elf32_Rel *reldyn = nullptr;
+              size_t relsz = 0;
+              Elf32_Word pltrel_type = DT_REL;
+              for (const Elf32_Dyn *d = dyn; d->d_tag != DT_NULL; ++d) {
+                  if (d->d_tag == DT_SYMTAB) symtab = reinterpret_cast<const Elf32_Sym *>(dyn_ptr(d->d_un.d_ptr));
+                  else if (d->d_tag == DT_STRTAB) strtab = reinterpret_cast<const char *>(dyn_ptr(d->d_un.d_ptr));
+                  else if (d->d_tag == DT_JMPREL) jmprel = reinterpret_cast<const Elf32_Rel *>(dyn_ptr(d->d_un.d_ptr));
+                  else if (d->d_tag == DT_PLTRELSZ) pltrelsz = d->d_un.d_val;
+                  else if (d->d_tag == DT_PLTREL) pltrel_type = d->d_un.d_val;
+                  else if (d->d_tag == DT_REL) reldyn = reinterpret_cast<const Elf32_Rel *>(dyn_ptr(d->d_un.d_ptr));
+                  else if (d->d_tag == DT_RELSZ) relsz = d->d_un.d_val;
+              }
+              if (!symtab || !strtab) return 0;
+
+              auto patch_rel_table = [&](const Elf32_Rel *rels, size_t bytes) {
+                  if (!rels || !bytes) return;
+                  size_t n = bytes / sizeof(Elf32_Rel);
+                  uintptr_t pgsz = (uintptr_t)getpagesize();
+                  for (size_t i = 0; i < n; i++) {
+                      uint32_t rtype = ELF32_R_TYPE(rels[i].r_info);
+                      if (rtype != R_ARM_JUMP_SLOT && rtype != R_ARM_GLOB_DAT) continue;
+                      uint32_t symidx = ELF32_R_SYM(rels[i].r_info);
+                      const char *sname = strtab + symtab[symidx].st_name;
+                      const HookSym *hs = find_hook_sym(sname);
+                      if (!hs) continue;
+                      uintptr_t slot_addr = info->dlpi_addr + rels[i].r_offset;
+                      uintptr_t page = slot_addr & ~(pgsz - 1);
+                      mprotect(reinterpret_cast<void *>(page), pgsz, PROT_READ | PROT_WRITE);
+                      *reinterpret_cast<void **>(slot_addr) = hs->fn;
+                      __builtin___clear_cache(reinterpret_cast<char *>(slot_addr), reinterpret_cast<char *>(slot_addr + sizeof(void *)));
+                      if (relro_start && slot_addr >= relro_start && slot_addr < relro_end) {
+                          mprotect(reinterpret_cast<void *>(page), pgsz, PROT_READ);
+                      }
+                  }
+              };
+
+              if (pltrel_type == DT_REL) patch_rel_table(jmprel, pltrelsz);
+              patch_rel_table(reldyn, relsz);
+              return 0;
+          }
+
+          static void *my_dlopen(const char *filename, int flags) {
+              void *h = orig_dlopen(filename, flags);
+              if (h && filename && !starts_with(filename, "/system/") && !starts_with(filename, "/vendor/")) {
+                  dl_iterate_phdr(dl_patch_cb, nullptr);
+              }
+              return h;
+          }
+
+          static void *my_android_dlopen_ext(const char *filename, int flags, const android_dlextinfo *extinfo) {
+              void *h = orig_android_dlopen_ext(filename, flags, extinfo);
+              if (h && filename && !starts_with(filename, "/system/") && !starts_with(filename, "/vendor/")) {
+                  dl_iterate_phdr(dl_patch_cb, nullptr);
+              }
+              return h;
+          }
+
+          static void register_initial_plt_hooks(Api *api) {
+              for (const auto &h : g_hooks) {
+                  if (*h.orig == nullptr) *h.orig = dlsym(RTLD_DEFAULT, h.name);
+              }
+              if (!orig_dlopen) orig_dlopen = reinterpret_cast<decltype(orig_dlopen)>(dlsym(RTLD_DEFAULT, "dlopen"));
+              if (!orig_android_dlopen_ext) orig_android_dlopen_ext = reinterpret_cast<decltype(orig_android_dlopen_ext)>(dlsym(RTLD_DEFAULT, "android_dlopen_ext"));
+
+              FILE *fp = fopen("/proc/self/maps", "r");
+              if (!fp) return;
+              struct DevIno { dev_t dev; ino_t ino; };
+              DevIno seen[256];
+              size_t seen_cnt = 0;
+              char line[1024];
+              while (fgets(line, sizeof(line), fp) != nullptr) {
+                  unsigned long long start, end, off;
+                  unsigned int maj, min;
+                  unsigned long long ino;
+                  char perms[8], path[512] = {0};
+                  if (sscanf(line, "%llx-%llx %7s %llx %x:%x %llu %511[^\n]",
+                             &start, &end, perms, &off, &maj, &min, &ino, path) < 7) {
+                      continue;
+                  }
+                  if (ino == 0 || path[0] != '/') continue;
+                  if (ci_contains(path, "romcloak") || strstr(path, "linker") ||
+                      ends_with(path, "/libc.so") || ends_with(path, "/libdl.so") || ends_with(path, "/libm.so")) {
+                      continue;
+                  }
+                  dev_t dev = makedev(maj, min);
+                  bool dup = false;
+                  for (size_t i = 0; i < seen_cnt; i++) {
+                      if (seen[i].dev == dev && seen[i].ino == (ino_t)ino) { dup = true; break; }
+                  }
+                  if (dup) continue;
+                  if (seen_cnt < 256) seen[seen_cnt++] = {dev, (ino_t)ino};
+
+                  for (const auto &h : g_hooks) {
+                      api->pltHookRegister(dev, (ino_t)ino, h.name, h.fn, h.orig);
+                  }
+                  if (strstr(path, "libnativeloader") || strstr(path, "libart") || strstr(path, "libopenjdk")) {
+                      api->pltHookRegister(dev, (ino_t)ino, "dlopen", reinterpret_cast<void *>(my_dlopen), reinterpret_cast<void **>(&orig_dlopen));
+                      api->pltHookRegister(dev, (ino_t)ino, "android_dlopen_ext", reinterpret_cast<void *>(my_android_dlopen_ext), reinterpret_cast<void **>(&orig_android_dlopen_ext));
+                  }
+              }
+              fclose(fp);
+              api->pltHookCommit();
+          }
+
+          static void install_java_hooks(JNIEnv *env) {
+              if (!env) return;
+              if (env->ExceptionCheck()) env->ExceptionClear();
+
+              jclass bbCls = env->FindClass("java/nio/ByteBuffer");
+              jclass imdCls = env->FindClass("dalvik/system/InMemoryDexClassLoader");
+              jclass clCls = env->FindClass("java/lang/ClassLoader");
+              if (!bbCls || !imdCls || !clCls) {
+                  if (env->ExceptionCheck()) env->ExceptionClear();
+                  return;
+              }
+              jmethodID getSysCl = env->GetStaticMethodID(clCls, "getSystemClassLoader", "()Ljava/lang/ClassLoader;");
+              jobject sysCl = env->CallStaticObjectMethod(clCls, getSysCl);
+              jobject byteBuf = env->NewDirectByteBuffer(const_cast<unsigned char *>(g_bridge_dex), (jlong)g_bridge_dex_len);
+              jmethodID imdInit = env->GetMethodID(imdCls, "<init>", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V");
+              jobject dexCl = env->NewObject(imdCls, imdInit, byteBuf, sysCl);
+              jmethodID loadClass = env->GetMethodID(clCls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+              jstring bridgeName = env->NewStringUTF("RomCloakBridge");
+              jclass bridgeCls = static_cast<jclass>(env->CallObjectMethod(dexCl, loadClass, bridgeName));
+              if (!bridgeCls || env->ExceptionCheck()) {
+                  if (env->ExceptionCheck()) env->ExceptionClear();
+                  return;
+              }
+
+              // Hook ServiceManager
+              jclass smCls = env->FindClass("android/os/ServiceManager");
+              jclass ismCls = env->FindClass("android/os/IServiceManager");
+              if (smCls && ismCls && !env->ExceptionCheck()) {
+                  jfieldID cacheFid = env->GetStaticFieldID(smCls, "sCache", "Ljava/util/Map;");
+                  if (cacheFid && !env->ExceptionCheck()) {
+                      jobject cacheObj = env->GetStaticObjectField(smCls, cacheFid);
+                      jmethodID cleanMid = env->GetStaticMethodID(bridgeCls, "cleanCacheMap", "(Ljava/lang/Object;)V");
+                      if (cacheObj && cleanMid) env->CallStaticVoidMethod(bridgeCls, cleanMid, cacheObj);
+                  } else if (env->ExceptionCheck()) {
+                      env->ExceptionClear();
+                  }
+
+                  jmethodID getISm = env->GetStaticMethodID(smCls, "getIServiceManager", "()Landroid/os/IServiceManager;");
+                  jfieldID smFid = env->GetStaticFieldID(smCls, "sServiceManager", "Landroid/os/IServiceManager;");
+                  if (getISm && smFid) {
+                      jobject origSm = env->CallStaticObjectMethod(smCls, getISm);
+                      jmethodID wrapSm = env->GetStaticMethodID(bridgeCls, "wrapServiceManager",
+                          "(Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/Object;");
+                      if (origSm && wrapSm) {
+                          jobject proxySm = env->CallStaticObjectMethod(bridgeCls, wrapSm, ismCls, origSm);
+                          if (proxySm && !env->ExceptionCheck()) {
+                              env->SetStaticObjectField(smCls, smFid, proxySm);
+                          }
+                      }
+                  }
+              }
+              if (env->ExceptionCheck()) env->ExceptionClear();
+
+              // Hook ActivityThread.sPackageManager
+              jclass atCls = env->FindClass("android/app/ActivityThread");
+              jclass ipmCls = env->FindClass("android/content/pm/IPackageManager");
+              jclass plsCls = env->FindClass("android/content/pm/ParceledListSlice");
+              if (atCls && ipmCls && plsCls && !env->ExceptionCheck()) {
+                  jmethodID getPm = env->GetStaticMethodID(atCls, "getPackageManager", "()Landroid/content/pm/IPackageManager;");
+                  jfieldID pmFid = env->GetStaticFieldID(atCls, "sPackageManager", "Landroid/content/pm/IPackageManager;");
+                  jmethodID getListMid = env->GetMethodID(plsCls, "getList", "()Ljava/util/List;");
+                  if (getPm && pmFid && getListMid) {
+                      jobject origPm = env->CallStaticObjectMethod(atCls, getPm);
+                      jobject getListObj = env->ToReflectedMethod(plsCls, getListMid, JNI_FALSE);
+                      jmethodID wrapPm = env->GetStaticMethodID(bridgeCls, "wrapPackageManager",
+                          "(Ljava/lang/Class;Ljava/lang/Object;Ljava/lang/reflect/Method;)Ljava/lang/Object;");
+                      if (origPm && getListObj && wrapPm && !env->ExceptionCheck()) {
+                          jobject proxyPm = env->CallStaticObjectMethod(bridgeCls, wrapPm, ipmCls, origPm, getListObj);
+                          if (proxyPm && !env->ExceptionCheck()) {
+                              env->SetStaticObjectField(atCls, pmFid, proxyPm);
+                          }
+                      }
+                  }
+              }
+              if (env->ExceptionCheck()) env->ExceptionClear();
+          }
+
+          static void hide_self_maps() {
+              int fd = (int)syscall(__NR_openat, AT_FDCWD, "/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
+              if (fd < 0) return;
+              FILE *fp = fdopen(fd, "r");
+              if (!fp) { close(fd); return; }
+
+              struct MapSlice { uintptr_t start, end; int prot; };
+              MapSlice slices[32];
+              size_t count = 0;
+              uintptr_t self_pc = reinterpret_cast<uintptr_t>(&hide_self_maps);
+              char line[1024];
+
+              while (fgets(line, sizeof(line), fp) != nullptr && count < 32) {
+                  unsigned long long start = 0, end = 0, off = 0, ino = 0;
+                  unsigned int maj = 0, min = 0;
+                  char perms[8] = {0}, path[512] = {0};
+                  if (sscanf(line, "%llx-%llx %7s %llx %x:%x %llu %511[^\n]",
+                             &start, &end, perms, &off, &maj, &min, &ino, path) < 8) {
+                      continue;
+                  }
+                  if (start >= end || (end - start) > (4ULL * 1024ULL * 1024ULL)) continue;
+                  if (perms[0] != 'r') continue;
+                  if (!ci_contains(path, "romcloak") && !ci_contains(path, "/data/adb")) continue;
+
+                  uintptr_t s = (uintptr_t)start, e = (uintptr_t)end;
+                  if ((perms[2] == 'x') && self_pc >= s && self_pc < e) continue;
+
+                  int prot = 0;
+                  if (perms[0] == 'r') prot |= PROT_READ;
+                  if (perms[1] == 'w') prot |= PROT_WRITE;
+                  if (perms[2] == 'x') prot |= PROT_EXEC;
+                  slices[count++] = {s, e, prot};
+              }
+              fclose(fp);
+
+              for (size_t i = 0; i < count; i++) {
+                  size_t sz = (size_t)(slices[i].end - slices[i].start);
+                  void *anon = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                  if (anon == MAP_FAILED) continue;
+                  memcpy(anon, reinterpret_cast<const void *>(slices[i].start), sz);
+                  if (slices[i].prot & PROT_EXEC) {
+                      __builtin___clear_cache(static_cast<char *>(anon), static_cast<char *>(anon) + sz);
+                  }
+                  if (mprotect(anon, sz, slices[i].prot) != 0) {
+                      munmap(anon, sz);
+                      continue;
+                  }
+                  void *moved = mremap(anon, sz, sz, MREMAP_MAYMOVE | MREMAP_FIXED,
+                                       reinterpret_cast<void *>(slices[i].start));
+                  if (moved == MAP_FAILED) {
+                      munmap(anon, sz);
+                  } else if (slices[i].prot & PROT_EXEC) {
+                      __builtin___clear_cache(static_cast<char *>(moved), static_cast<char *>(moved) + sz);
+                  }
+              }
+          }
+
+          static bool pkg_matches_file(const char *path, const char *base_pkg, bool *file_nonempty) {
+              FILE *f = fopen(path, "r");
+              if (!f) return false;
+              char line[256];
+              bool any = false, hit = false;
+              while (fgets(line, sizeof(line), f) != nullptr) {
+                  char *p = line;
+                  while (*p == ' ' || *p == '\t') p++;
+                  size_t l = strlen(p);
+                  while (l > 0 && (p[l - 1] == '\n' || p[l - 1] == '\r' || p[l - 1] == ' ' || p[l - 1] == '\t')) p[--l] = '\0';
+                  if (l == 0 || p[0] == '#') continue;
+                  any = true;
+                  if (strcmp(p, base_pkg) == 0 || strcmp(p, "*") == 0) { hit = true; break; }
+              }
+              fclose(f);
+              if (file_nonempty) *file_nonempty = any;
+              return hit;
+          }
+
+          static void companion_handler(int fd) {
+              uint32_t len = 0;
+              uint8_t allow = 1;
+              if (read(fd, &len, sizeof(len)) == sizeof(len) && len > 0 && len < 256) {
+                  char pkg[256] = {0};
+                  if (read(fd, pkg, len) == (ssize_t)len) {
+                      char *colon = strchr(pkg, ':');
+                      if (colon) *colon = '\0';
+                      bool has_targets = false;
+                      bool in_targets = pkg_matches_file("/data/adb/romcloak/targets.txt", pkg, &has_targets);
+                      if (has_targets) {
+                          allow = in_targets ? 1 : 0;
+                      } else {
+                          bool dummy = false;
+                          allow = pkg_matches_file("/data/adb/romcloak/exclude.txt", pkg, &dummy) ? 0 : 1;
+                      }
+                  }
+              }
+              write(fd, &allow, sizeof(allow));
+          }
+
+          class RomCloakModule : public zygisk::ModuleBase {
+          public:
+              void onLoad(Api *api, JNIEnv *env) override {
+                  this->api = api;
+                  this->env = env;
+              }
+
+              void preServerSpecialize(ServerSpecializeArgs *) override {
+                  api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+              }
+
+              void preAppSpecialize(AppSpecializeArgs *args) override {
+                  should_hook = false;
+                  if (!args || args->uid < 10000) {
+                      api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+                      return;
+                  }
+                  uint32_t flags = api->getFlags();
+                  if (flags & (zygisk::PROCESS_GRANTED_ROOT | zygisk::PROCESS_IS_MANAGER)) {
+                      api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+                      return;
+                  }
+                  const char *name = args->nice_name ? env->GetStringUTFChars(args->nice_name, nullptr) : nullptr;
+                  if (!name || !*name ||
+                      strcmp(name, "system") == 0 || strcmp(name, "android") == 0 ||
+                      starts_with(name, "com.android.") || starts_with(name, "org.lineageos.") ||
+                      starts_with(name, "com.mediatek.") || starts_with(name, "com.samsung.") ||
+                      starts_with(name, "com.sec.") || starts_with(name, "com.qualcomm.") ||
+                      starts_with(name, "com.google.android.gms") || starts_with(name, "com.google.android.gsf") ||
+                      starts_with(name, "org.bakasu.") || starts_with(name, "me.weishu.kernelsu")) {
+                      if (name) env->ReleaseStringUTFChars(args->nice_name, name);
+                      api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+                      return;
+                  }
+                  uint8_t allow = 1;
+                  int cfd = api->connectCompanion();
+                  if (cfd >= 0) {
+                      uint32_t len = (uint32_t)strnlen(name, 255);
+                      if (write(cfd, &len, sizeof(len)) == sizeof(len) && write(cfd, name, len) == (ssize_t)len) {
+                          read(cfd, &allow, sizeof(allow));
+                      }
+                      close(cfd);
+                  }
+                  env->ReleaseStringUTFChars(args->nice_name, name);
+                  if (!allow && !(flags & zygisk::PROCESS_ON_DENYLIST)) {
+                      api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+                      return;
+                  }
+                  should_hook = true;
+              }
+
+              void postAppSpecialize(const AppSpecializeArgs *) override {
+                  if (!should_hook) return;
+                  register_initial_plt_hooks(api);
+                  install_java_hooks(env);
+                  hide_self_maps();
+              }
+
+          private:
+              Api *api = nullptr;
+              JNIEnv *env = nullptr;
+              bool should_hook = false;
+          };
+
+          REGISTER_ZYGISK_MODULE(RomCloakModule)
+          REGISTER_ZYGISK_COMPANION(companion_handler)
+          CPP
+
+          NDK_CXX="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi26-clang++"
+          test -x "$NDK_CXX"
+          "$NDK_CXX" -std=c++17 -Oz -fPIC -shared \
+            -fvisibility=hidden -fvisibility-inlines-hidden \
+            -ffunction-sections -fdata-sections -Wl,--gc-sections -s \
+            -Iromcloak-build/src \
+            romcloak-build/src/RomCloak.cpp \
+            -o romcloak-build/mod/zygisk/armeabi-v7a.so \
+            -llog -ldl
+
+          cat <<'PROP' > romcloak-build/mod/module.prop
+          id=romcloak_j2p
+          name=J2P ROM Cloak (LineageOS, Bootloader & Mounts/Maps Hook)
+          version=v2.0
+          versionCode=2
+          author=Antigravity-J2P
+          description=Per-app Zygisk hook hiding LineageOS traces, 27 Bootloader/Warranty props, getmntent mounts & mremap maps (armeabi-v7a).
+          PROP
+
+          cat <<'CUST' > romcloak-build/mod/customize.sh
+          SKIPUNZIP=0
+          ui_print "- Installing J2P ROM Cloak (armeabi-v7a Zygisk Hook)..."
+          mkdir -p /data/adb/romcloak
+          chmod 0755 /data/adb/romcloak
+          if [ ! -f /data/adb/romcloak/exclude.txt ]; then
+            cat <<'EOF' > /data/adb/romcloak/exclude.txt
+          # One package name per line to exclude from RomCloak (default: hooks all non-system/non-root 3rd-party apps).
+          # To switch to strict whitelist mode, create /data/adb/romcloak/targets.txt with one package per line.
+          EOF
+            chmod 0644 /data/adb/romcloak/exclude.txt
+          fi
+          ui_print "- Remember: Ensure ReZygisk or ZygiskNext (armeabi-v7a) is installed & active."
+          CUST
+
+          mkdir -p romcloak-build/rom-payload/system/etc/j2prime/romcloak/zygisk
+          cp -f romcloak-build/mod/module.prop romcloak-build/rom-payload/system/etc/j2prime/romcloak/module.prop
+          cp -f romcloak-build/mod/zygisk/armeabi-v7a.so romcloak-build/rom-payload/system/etc/j2prime/romcloak/zygisk/armeabi-v7a.so
+
+          python3 - <<'PY'
+          import pathlib, zipfile
+          mod = pathlib.Path("romcloak-build/mod")
+          with zipfile.ZipFile("romcloak-build/RomCloak-J2P-armeabi-v7a.zip", "w", zipfile.ZIP_DEFLATED) as zf:
+              for p in sorted(mod.rglob("*")):
+                  if p.is_file():
+                      zf.write(p, p.relative_to(mod).as_posix())
+          print("Built romcloak-build/RomCloak-J2P-armeabi-v7a.zip")
+          PY
+
+      - name: Upload RomCloak Zygisk Module ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: RomCloak-J2P-Zygisk-armeabi-v7a
+          path: romcloak-build/RomCloak-J2P-armeabi-v7a.zip
+
+      - name: Upload RomCloak /system Payload for ROM Integration
+        uses: actions/upload-artifact@v4
+        with:
+          name: RomCloak-ROM-System-Payload
+          path: romcloak-build/rom-payload/system
+
+  build-rezygisk:
+    name: Build ReZygisk Module (armeabi-v7a)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_manager }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install ReZygisk host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-cryptography zip make git
+
+      - name: Setup Android NDK r29
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r29
+
+      - name: Clone ReZygisk (recursive) & patch WebUI for 32-bit
+        run: |
+          rm -rf rezygisk
+          git clone --depth=1 --recursive https://github.com/PerformanC/ReZygisk.git rezygisk
+          sed -i 's|zygisk-ptrace64|zygisk-ptrace32|g' rezygisk/webroot/js/pages/actions/index.js
+          grep -q 'zygisk-ptrace32' rezygisk/webroot/js/pages/actions/index.js
+
+      - name: Build ReZygisk armeabi-v7a release ZIP
+        working-directory: rezygisk
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          export PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          if grep -qE '^release:' Makefile; then
+            make release ARCHS="armeabi-v7a"
+          else
+            make ARCHS="armeabi-v7a"
+          fi
+          mkdir -p dist-rezygisk
+          find . -maxdepth 4 -type f -name "*.zip" ! -path "./dist-rezygisk/*" -exec cp -f {} dist-rezygisk/ \;
+          if [ -z "$(ls -A dist-rezygisk)" ] && grep -qE '^zip:' Makefile; then
+            make zip ARCHS="armeabi-v7a"
+            find . -maxdepth 4 -type f -name "*.zip" ! -path "./dist-rezygisk/*" -exec cp -f {} dist-rezygisk/ \;
+          fi
+          test -n "$(ls -A dist-rezygisk)"
+          ls -lh dist-rezygisk/
+
+      - name: Upload ReZygisk ARM32 Module ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: ReZygisk-armeabi-v7a
+          path: rezygisk/dist-rezygisk/*.zip
+
+  build-mountify:
+    name: Build Mountify Metamodule (3.18.22 ARM32 OverlayFS)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_manager }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Package Mountify BakaSU ARM32 Metamodule ZIP
+        run: |
+          rm -rf mountify-build
+          mkdir -p mountify-build/mod
+
+          cat <<'PROP' > mountify-build/mod/module.prop
+          id=mountify_j2p
+          name=Mountify OverlayFS Metamodule (3.18.22 ARM32)
+          version=v1.0-j2p
+          versionCode=100
+          author=Antigravity-J2P
+          description=BakaSU metamodule staging enabled modules into tmpfs and mounting single-lowerdir OverlayFS (Linux 3.18.22 compatible) with ksud kernel umount registration.
+          metamodule=1
+          PROP
+
+          cat <<'CUST' > mountify-build/mod/customize.sh
+          SKIPUNZIP=0
+          ui_print "- Installing Mountify BakaSU Metamodule (Linux 3.18.22 ARM32)..."
+          if grep -qw overlay /proc/filesystems 2>/dev/null; then
+            ui_print "- Kernel overlayfs support detected."
+          else
+            ui_print "! Warning: overlayfs not listed in /proc/filesystems yet."
+          fi
+          CUST
+
+          cat <<'MINST' > mountify-build/mod/metainstall.sh
+          # Sourced by ksud module installer; preserve partition trees for metamount.sh.
+          handle_partition() {
+            return 0
+          }
+          MINST
+
+          cat <<'MMOUNT' > mountify-build/mod/metamount.sh
+          #!/system/bin/sh
+          MODS_DIR="/data/adb/modules"
+          STAGE="/dev/.j2_ovr"
+          KSUD="/data/adb/ksud"
+
+          grep -qw overlay /proc/filesystems || exit 0
+          [ -d "$MODS_DIR" ] || exit 0
+
+          has_files() {
+            [ -d "$1" ] && [ -n "$(ls -A "$1" 2>/dev/null)" ]
+          }
+
+          umount "$STAGE" 2>/dev/null || true
+          rm -rf "$STAGE" 2>/dev/null || true
+          mkdir -p "$STAGE" || exit 0
+          mount -t tmpfs -o mode=0755,context=u:object_r:system_file:s0 tmpfs "$STAGE" 2>/dev/null || \
+            mount -t tmpfs -o mode=0755 tmpfs "$STAGE" || exit 0
+
+          for m in "$MODS_DIR"/*; do
+            [ -d "$m" ] || continue
+            [ -f "$m/disable" ] && continue
+            [ -f "$m/remove" ] && continue
+            [ -f "$m/skip_mount" ] && continue
+            if [ -f "$m/module.prop" ] && grep -qE '^metamodule=1' "$m/module.prop"; then
+              continue
+            fi
+
+            for part in system vendor product system_ext odm; do
+              [ -d "$m/$part" ] || continue
+              if [ "$part" = "system" ]; then
+                mkdir -p "$STAGE/system/upper"
+                cp -af "$m/system/." "$STAGE/system/upper/" 2>/dev/null || true
+              elif [ -L "/$part" ]; then
+                mkdir -p "$STAGE/system/upper/$part"
+                cp -af "$m/$part/." "$STAGE/system/upper/$part/" 2>/dev/null || true
+              elif [ -d "/$part" ]; then
+                mkdir -p "$STAGE/$part/upper"
+                cp -af "$m/$part/." "$STAGE/$part/upper/" 2>/dev/null || true
+              fi
+            done
+          done
+
+          mounted_any=0
+          for part in system vendor product system_ext odm; do
+            UPPER="$STAGE/$part/upper"
+            WORK="$STAGE/$part/work"
+            TARGET="/$part"
+            has_files "$UPPER" || continue
+            [ -d "$TARGET" ] || continue
+            [ -L "$TARGET" ] && continue
+            rm -rf "$WORK" 2>/dev/null || true
+            mkdir -p "$WORK" || continue
+            if mount -t overlay -o "lowerdir=$TARGET,upperdir=$UPPER,workdir=$WORK" KSU "$TARGET" 2>/dev/null; then
+              mounted_any=1
+              if [ -x "$KSUD" ]; then
+                "$KSUD" kernel umount add "$TARGET" -f 2 >/dev/null 2>&1 || true
+              fi
+            else
+              rm -rf "$STAGE/$part" 2>/dev/null || true
+            fi
+          done
+
+          if [ "$mounted_any" -eq 1 ] && [ -x "$KSUD" ]; then
+            "$KSUD" kernel notify-module-mounted >/dev/null 2>&1 || true
+          fi
+          exit 0
+          MMOUNT
+
+          chmod 0755 mountify-build/mod/metamount.sh
+          chmod 0644 mountify-build/mod/customize.sh mountify-build/mod/metainstall.sh mountify-build/mod/module.prop
+          sh -n mountify-build/mod/metamount.sh
+          sh -n mountify-build/mod/metainstall.sh
+          sh -n mountify-build/mod/customize.sh
+
+          python3 - <<'PY'
+          import pathlib, zipfile
+          mod = pathlib.Path("mountify-build/mod")
+          with zipfile.ZipFile("mountify-build/Mountify-BakaSU-ARM32.zip", "w", zipfile.ZIP_DEFLATED) as zf:
+              for p in sorted(mod.rglob("*")):
+                  if p.is_file():
+                      zf.write(p, p.relative_to(mod).as_posix())
+          print("Built mountify-build/Mountify-BakaSU-ARM32.zip")
+          PY
+
+      - name: Upload Mountify Metamodule ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mountify-BakaSU-ARM32
+          path: mountify-build/Mountify-BakaSU-ARM32.zip
 
   build-kernel:
     name: Build 3.18.22 Kernel + BakaSU Manual Hooks
@@ -313,9 +2463,114 @@ jobs:
               ("kernel/kallsyms.c",
                "\t/* Some debugging symbols have no name.  Ignore them. */\n\tif (!iter->name[0])\n\t\treturn 0;\n",
                "\t/* Some debugging symbols have no name.  Ignore them. */\n\tif (!iter->name[0])\n\t\treturn 0;\n\n#ifdef CONFIG_KSU\n\tif (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&\n\t    (strstr(iter->name, \"ksu_\") ||\n\t     strstr(iter->name, \"_ksu\") ||\n\t     !strncmp(iter->name, \"ksu\", 3) ||\n\t     strstr(iter->name, \"try_umount\")))\n\t\treturn 0;\n#endif\n", 1),
+              ("BakaSU/uapi/feature.h",
+               "    // 5 was webview_zygote_umount (v3.3.0), keep it unused so stale configs don't apply\n    KSU_FEATURE_SHELL_SU_ADB_ONLY = 6,\n\n    KSU_FEATURE_MAX\n};",
+               "    // 5 was webview_zygote_umount (v3.3.0), keep it unused so stale configs don't apply\n    KSU_FEATURE_SHELL_SU_ADB_ONLY = 6,\n    KSU_FEATURE_AVC_SPOOF = 7,\n    KSU_FEATURE_MOUNT_HIDE = 8,\n    KSU_FEATURE_MAPS_HIDE = 9,\n    KSU_FEATURE_HOSTS_REDIRECT = 10,\n    KSU_FEATURE_STEALTH_VFS = 11,\n\n    KSU_FEATURE_MAX\n};", 1),
+              ("BakaSU/kernel/policy/feature.c",
+               '    [KSU_FEATURE_SHELL_SU_ADB_ONLY] = "shell_su_adb_only",\n',
+               '    [KSU_FEATURE_SHELL_SU_ADB_ONLY] = "shell_su_adb_only",\n    [KSU_FEATURE_AVC_SPOOF] = "avc_spoof",\n    [KSU_FEATURE_MOUNT_HIDE] = "mount_hide",\n    [KSU_FEATURE_MAPS_HIDE] = "maps_hide",\n    [KSU_FEATURE_HOSTS_REDIRECT] = "hosts_redirect",\n    [KSU_FEATURE_STEALTH_VFS] = "stealth_vfs",\n', 1),
+              ("BakaSU/kernel/policy/feature.c",
+               "    if (feature_id >= KSU_FEATURE_MAX) {\n",
+               "    if (feature_id == 10003) {\n        feature_id = KSU_FEATURE_AVC_SPOOF;\n    }\n    if (feature_id >= KSU_FEATURE_MAX) {\n", 3),
+              ("BakaSU/kernel/include/klog.h",
+               '#include <linux/printk.h>\n\n#ifdef pr_fmt\n#undef pr_fmt\n#define pr_fmt(fmt) "KernelSU: " fmt\n#endif',
+               '#include <linux/printk.h>\n\n#ifdef pr_fmt\n#undef pr_fmt\n#define pr_fmt(fmt) "KernelSU: " fmt\n#endif\n\n#ifndef CONFIG_KSU_DEBUG\n#undef pr_info\n#define pr_info(fmt, ...) no_printk(fmt, ##__VA_ARGS__)\n#undef pr_notice\n#define pr_notice(fmt, ...) no_printk(fmt, ##__VA_ARGS__)\n#undef pr_warn\n#define pr_warn(fmt, ...) no_printk(fmt, ##__VA_ARGS__)\n#undef pr_warning\n#define pr_warning(fmt, ...) no_printk(fmt, ##__VA_ARGS__)\n#undef pr_err\n#define pr_err(fmt, ...) no_printk(fmt, ##__VA_ARGS__)\n#undef pr_cont\n#define pr_cont(fmt, ...) no_printk(fmt, ##__VA_ARGS__)\n#endif', 1),
+              ("BakaSU/kernel/supercall/dispatch.c",
+               "    u64 reply = (u64)*arg;\n",
+               "    u64 reply = (u64)(uintptr_t)*arg;\n", 1),
+              ("BakaSU/kernel/supercall/dispatch.c",
+               "(void __user *)u_pptr",
+               "(void __user *)(uintptr_t)u_pptr", 1),
+              ("BakaSU/kernel/supercall/dispatch.c",
+               "(char __user *)u_ptr",
+               "(char __user *)(uintptr_t)u_ptr", 1),
+              ("BakaSU/kernel/supercall/dispatch.c",
+               "(char __user *)(u_ptr + strlen(release_buf) + 1)",
+               "(char __user *)(uintptr_t)(u_ptr + strlen(release_buf) + 1)", 1),
+              ("BakaSU/kernel/selinux/rules.c",
+               "void apply_kernelsu_rules()",
+               "extern void ksu_j2_avc_init_sids(void);\n\nvoid apply_kernelsu_rules()", 1),
+              ("BakaSU/kernel/selinux/rules.c",
+               "    ksu_publish_original_symbols(symbols);\n    ksu_unlock_sepolicy_legacy();\n\n    reset_avc_cache(seqno);\n",
+               "    ksu_publish_original_symbols(symbols);\n    ksu_unlock_sepolicy_legacy();\n\n    reset_avc_cache(seqno);\n    ksu_j2_avc_init_sids();\n", 2),
               ("BakaSU/kernel/selinux/rules.c",
                "    ksu_allow(db, \"init\", \"adb_data_file\", \"dir\", ALL); // #1289\n",
                "    ksu_allow(db, \"init\", \"adb_data_file\", \"dir\", ALL); // #1289\n    ksu_allow(db, \"init\", \"hal_audio_default\", \"process\", \"noatsecure\");\n    ksu_allow(db, \"init\", \"hal_camera_default\", \"process\", \"noatsecure\");\n    ksu_allow(db, \"init\", \"su\", \"process\", \"noatsecure\");\n    ksu_allow(db, \"su\", \"shell_exec\", \"file\", ALL);\n    ksu_allow(db, \"su\", \"vendor_shell_exec\", \"file\", ALL);\n", 1),
+              ("BakaSU/kernel/feature/kernel_umount.c",
+               "#include \"feature/sucompat.h\"\n",
+               "#include \"feature/sucompat.h\"\n#include <linux/dcache.h>\n#include <linux/fs.h>\n#include <linux/mount.h>\n#include <linux/namei.h>\n#include <linux/security.h>\n#include <linux/slab.h>\n#include \"policy/feature.h\"\n\nstatic bool ksu_j2_avc_spoof_enabled = true;\nstatic bool ksu_j2_mount_hide_enabled = true;\nstatic bool ksu_j2_maps_hide_enabled = true;\nstatic bool ksu_j2_hosts_redirect_enabled = true;\nstatic bool ksu_j2_stealth_vfs_enabled = true;\nstatic u32 j2_sid_su;\nstatic u32 j2_sid_init;\n\nstatic bool j2_ascii_ends_with(const char *s, size_t len, const char *suf)\n{\n    size_t slen = strlen(suf);\n    return len >= slen && !memcmp(s + len - slen, suf, slen);\n}\n\nstatic bool j2_strcasestr_has(const char *hay, size_t len, const char *needle)\n{\n    size_t nlen = strlen(needle);\n    size_t i, j;\n    if (!hay || !nlen || len < nlen)\n        return false;\n    for (i = 0; i <= len - nlen; i++) {\n        for (j = 0; j < nlen; j++) {\n            unsigned char a = (unsigned char)hay[i + j];\n            unsigned char b = (unsigned char)needle[j];\n            if (a >= 'A' && a <= 'Z')\n                a += 'a' - 'A';\n            if (b >= 'A' && b <= 'Z')\n                b += 'a' - 'A';\n            if (a != b)\n                break;\n        }\n        if (j == nlen)\n            return true;\n    }\n    return false;\n}\n\nstatic bool ksu_j2_should_hide_uid_raw(void)\n{\n    uid_t uid;\n    if (!ksu_boot_completed)\n        return false;\n    uid = from_kuid(&init_user_ns, current_uid());\n    if (uid < 10000)\n        return false;\n    if (uid >= 90000)\n        return true;\n    return ksu_uid_should_umount(uid);\n}\n\nbool ksu_j2_should_hide_uid(void)\n{\n    return READ_ONCE(ksu_j2_stealth_vfs_enabled) && ksu_j2_should_hide_uid_raw();\n}\nEXPORT_SYMBOL(ksu_j2_should_hide_uid);\n\nvoid ksu_j2_avc_init_sids(void)\n{\n    u32 sid = 0;\n\n    if (security_secctx_to_secid(\"u:r:su:s0\", sizeof(\"u:r:su:s0\") - 1, &sid) == 0 && sid)\n        WRITE_ONCE(j2_sid_su, sid);\n    sid = 0;\n    if (security_secctx_to_secid(\"u:r:init:s0\", sizeof(\"u:r:init:s0\") - 1, &sid) == 0 && sid)\n        WRITE_ONCE(j2_sid_init, sid);\n}\nEXPORT_SYMBOL(ksu_j2_avc_init_sids);\n\nvoid ksu_j2_avc_spoof(u32 *ssid, u32 *tsid)\n{\n    u32 su, init;\n\n    if (!READ_ONCE(ksu_j2_avc_spoof_enabled))\n        return;\n    su = READ_ONCE(j2_sid_su);\n    init = READ_ONCE(j2_sid_init);\n    if (!su || !init)\n        return;\n    if (ssid && *ssid == su)\n        *ssid = init;\n    if (tsid && *tsid == su)\n        *tsid = init;\n}\nEXPORT_SYMBOL(ksu_j2_avc_spoof);\n\nbool ksu_j2_should_hide_mnt_parts(const struct vfsmount *mnt, const char *devname, struct dentry *mntpoint)\n{\n    char *buf, *p;\n    bool hide = false;\n\n    if (!READ_ONCE(ksu_j2_mount_hide_enabled) || !ksu_j2_should_hide_uid_raw())\n        return false;\n    if (devname && (!strcmp(devname, \"KSU\") || !strcmp(devname, \"APatch\") ||\n                    !strcmp(devname, \"magisk\") || !strcmp(devname, \"mountify\") ||\n                    strstr(devname, \"/data/adb\")))\n        return true;\n    if (mnt && mnt->mnt_sb && mnt->mnt_sb->s_type && mnt->mnt_sb->s_type->name &&\n        !strcmp(mnt->mnt_sb->s_type->name, \"overlay\"))\n        return true;\n    if (!mntpoint)\n        return false;\n    buf = kmalloc(256, GFP_NOWAIT | __GFP_NOWARN);\n    if (!buf)\n        return false;\n    p = dentry_path_raw(mntpoint, buf, 256);\n    if (!IS_ERR(p) && (strstr(p, \"/adb\") || strstr(p, \"addon.d\")))\n        hide = true;\n    kfree(buf);\n    return hide;\n}\nEXPORT_SYMBOL(ksu_j2_should_hide_mnt_parts);\n\nbool ksu_j2_should_hide_vm_file(struct file *file)\n{\n    const struct dentry *d;\n    int depth = 0;\n    bool cand = false;\n    char *buf, *p;\n    bool hide = false;\n\n    if (!READ_ONCE(ksu_j2_maps_hide_enabled) || !file || !file->f_path.dentry || !ksu_j2_should_hide_uid_raw())\n        return false;\n    for (d = file->f_path.dentry; d && depth < 6; depth++) {\n        const char *pname = (const char *)d->d_name.name;\n        size_t plen = d->d_name.len;\n        if (pname && ((plen == 3 && !memcmp(pname, \"adb\", 3)) ||\n                      (plen == 7 && !memcmp(pname, \"addon.d\", 7)) ||\n                      j2_strcasestr_has(pname, plen, \"romcloak\") ||\n                      j2_strcasestr_has(pname, plen, \"zygisk\") ||\n                      j2_strcasestr_has(pname, plen, \"lsposed\") ||\n                      j2_strcasestr_has(pname, plen, \"lineage\"))) {\n            cand = true;\n            break;\n        }\n        if (!d->d_parent || d->d_parent == d)\n            break;\n        d = d->d_parent;\n    }\n    if (!cand)\n        return false;\n    buf = kmalloc(256, GFP_NOWAIT | __GFP_NOWARN);\n    if (!buf)\n        return false;\n    p = d_path(&file->f_path, buf, 256);\n    if (!IS_ERR(p)) {\n        if (strstr(p, \"/data/adb\") || strstr(p, \"/system/addon.d\") ||\n            j2_strcasestr_has(p, strlen(p), \"romcloak\") ||\n            j2_strcasestr_has(p, strlen(p), \"zygisk\") ||\n            j2_strcasestr_has(p, strlen(p), \"lsposed\") ||\n            j2_strcasestr_has(p, strlen(p), \"org.lineageos.\"))\n            hide = true;\n    }\n    kfree(buf);\n    return hide;\n}\nEXPORT_SYMBOL(ksu_j2_should_hide_vm_file);\n\nstruct filename *ksu_j2_maybe_redirect_hosts(const char __user *filename, int flags)\n{\n    char buf[32];\n    long n;\n    struct path hp;\n    struct filename *fn;\n\n    if (!READ_ONCE(ksu_j2_hosts_redirect_enabled) || !ksu_boot_completed || !filename)\n        return NULL;\n    if ((flags & O_ACCMODE) != O_RDONLY)\n        return NULL;\n    n = strncpy_from_user(buf, filename, sizeof(buf) - 1);\n    if (n <= 0 || n >= sizeof(buf) - 1)\n        return NULL;\n    buf[n] = '\\0';\n    if (strcmp(buf, \"/system/etc/hosts\") && strcmp(buf, \"/etc/hosts\"))\n        return NULL;\n    if (kern_path(\"/data/adb/hosts\", LOOKUP_FOLLOW, &hp))\n        return NULL;\n    path_put(&hp);\n    fn = getname_kernel(\"/data/adb/hosts\");\n    return IS_ERR(fn) ? NULL : fn;\n}\nEXPORT_SYMBOL(ksu_j2_maybe_redirect_hosts);\n\nstatic bool j2_match_hidden_abs(const char *abs)\n{\n    size_t len;\n    const char *base;\n\n    if (!abs || abs[0] != '/')\n        return false;\n\n    if (!strcmp(abs, \"/data/adb\") || !strncmp(abs, \"/data/adb/\", 10))\n        return true;\n    if (!strcmp(abs, \"/system/addon.d\") || !strncmp(abs, \"/system/addon.d/\", 16))\n        return true;\n\n    len = strlen(abs);\n    base = strrchr(abs, '/');\n    base = base ? (base + 1) : abs;\n\n    if (strstr(abs, \"/etc/selinux/\") && j2_ascii_ends_with(abs, len, \".cil\"))\n        return true;\n    if ((strstr(abs, \"/etc/init/\") || !strncmp(abs, \"/init.lineage\", 13)) &&\n        j2_strcasestr_has(base, strlen(base), \"lineage\"))\n        return true;\n    if (strstr(abs, \"/etc/permissions/\") &&\n        j2_strcasestr_has(base, strlen(base), \"lineage\"))\n        return true;\n\n    return false;\n}\n\nstatic bool j2_dentry_name_candidate(const struct dentry *dentry)\n{\n    const struct dentry *d;\n    int depth = 0;\n    const char *name;\n    size_t nlen;\n    if (!dentry || !dentry->d_name.name)\n        return false;\n    name = (const char *)dentry->d_name.name;\n    nlen = dentry->d_name.len;\n    if (j2_ascii_ends_with(name, nlen, \".cil\") ||\n        j2_strcasestr_has(name, nlen, \"lineage\"))\n        return true;\n    for (d = dentry; d && depth < 5; depth++) {\n        const char *pname = (const char *)d->d_name.name;\n        size_t plen = d->d_name.len;\n        if (pname && ((plen == 3 && !memcmp(pname, \"adb\", 3)) ||\n                      (plen == 7 && !memcmp(pname, \"addon.d\", 7))))\n            return true;\n        if (!d->d_parent || d->d_parent == d)\n            break;\n        d = d->d_parent;\n    }\n    return false;\n}\n\nbool ksu_j2_should_hide_user_path(const char __user *filename)\n{\n    char buf[256];\n    long n;\n\n    if (!filename || !ksu_j2_should_hide_uid())\n        return false;\n\n    n = strncpy_from_user(buf, filename, sizeof(buf) - 1);\n    if (n <= 0)\n        return false;\n    buf[n] = '\\0';\n    if (buf[0] != '/')\n        return false;\n\n    return j2_match_hidden_abs(buf);\n}\nEXPORT_SYMBOL(ksu_j2_should_hide_user_path);\n\nbool ksu_j2_should_hide_dpath(const struct path *path)\n{\n    char *buf, *p;\n    bool ret = false;\n\n    if (!path || !path->dentry || !ksu_j2_should_hide_uid())\n        return false;\n\n    if (!j2_dentry_name_candidate(path->dentry))\n        return false;\n\n    buf = kmalloc(512, GFP_KERNEL);\n    if (!buf)\n        return false;\n    p = d_path((struct path *)path, buf, 512);\n    if (!IS_ERR(p))\n        ret = j2_match_hidden_abs(p);\n    kfree(buf);\n    return ret;\n}\nEXPORT_SYMBOL(ksu_j2_should_hide_dpath);\n\nint ksu_j2_dir_hide_flags(struct file *file)\n{\n    const char *name;\n    size_t nlen;\n    char *buf, *p;\n    size_t plen;\n    int flags = 0;\n\n    if (!file || !file->f_path.dentry || !ksu_j2_should_hide_uid())\n        return 0;\n\n    name = (const char *)file->f_path.dentry->d_name.name;\n    nlen = file->f_path.dentry->d_name.len;\n    if (!((nlen == 1 && name[0] == '/') ||\n          (nlen == 4 && !memcmp(name, \"data\", 4)) ||\n          (nlen == 6 && !memcmp(name, \"system\", 6)) ||\n          (nlen == 7 && !memcmp(name, \"selinux\", 7)) ||\n          (nlen == 4 && !memcmp(name, \"init\", 4)) ||\n          (nlen == 11 && !memcmp(name, \"permissions\", 11))))\n        return 0;\n\n    buf = kmalloc(256, GFP_KERNEL);\n    if (!buf)\n        return 0;\n    p = d_path(&file->f_path, buf, 256);\n    if (!IS_ERR(p)) {\n        plen = strlen(p);\n        if (!strcmp(p, \"/data\"))\n            flags = 1;\n        else if (!strcmp(p, \"/system\"))\n            flags = 2;\n        else if (j2_ascii_ends_with(p, plen, \"/etc/selinux\"))\n            flags = 4;\n        else if (j2_ascii_ends_with(p, plen, \"/etc/init\") || !strcmp(p, \"/\"))\n            flags = 8;\n        else if (j2_ascii_ends_with(p, plen, \"/etc/permissions\"))\n            flags = 16;\n    }\n    kfree(buf);\n    return flags;\n}\nEXPORT_SYMBOL(ksu_j2_dir_hide_flags);\n\nbool ksu_j2_hide_dirent(int flags, const char *name, int namlen)\n{\n    if (!flags || !name || namlen <= 0)\n        return false;\n    if ((flags & 1) && namlen == 3 && !memcmp(name, \"adb\", 3))\n        return true;\n    if ((flags & 2) && namlen == 7 && !memcmp(name, \"addon.d\", 7))\n        return true;\n    if ((flags & 4) && j2_ascii_ends_with(name, (size_t)namlen, \".cil\"))\n        return true;\n    if ((flags & 8) && j2_strcasestr_has(name, (size_t)namlen, \"lineage\"))\n        return true;\n    if ((flags & 16) && j2_strcasestr_has(name, (size_t)namlen, \"lineage\"))\n        return true;\n    return false;\n}\nEXPORT_SYMBOL(ksu_j2_hide_dirent);\n", 1),
+              ("BakaSU/kernel/feature/kernel_umount.c",
+               "void __init ksu_kernel_umount_init(void)\n{",
+               "static int j2_avc_spoof_get(u64 *v) { *v = READ_ONCE(ksu_j2_avc_spoof_enabled) ? 1 : 0; return 0; }\nstatic int j2_avc_spoof_set(u64 v) { WRITE_ONCE(ksu_j2_avc_spoof_enabled, v != 0); if (v) ksu_j2_avc_init_sids(); return 0; }\nstatic const struct ksu_feature_handler j2_avc_spoof_handler = {\n    .feature_id = KSU_FEATURE_AVC_SPOOF,\n    .name = \"avc_spoof\",\n    .get_handler = j2_avc_spoof_get,\n    .set_handler = j2_avc_spoof_set,\n};\nstatic int j2_mount_hide_get(u64 *v) { *v = READ_ONCE(ksu_j2_mount_hide_enabled) ? 1 : 0; return 0; }\nstatic int j2_mount_hide_set(u64 v) { WRITE_ONCE(ksu_j2_mount_hide_enabled, v != 0); return 0; }\nstatic const struct ksu_feature_handler j2_mount_hide_handler = {\n    .feature_id = KSU_FEATURE_MOUNT_HIDE,\n    .name = \"mount_hide\",\n    .get_handler = j2_mount_hide_get,\n    .set_handler = j2_mount_hide_set,\n};\nstatic int j2_maps_hide_get(u64 *v) { *v = READ_ONCE(ksu_j2_maps_hide_enabled) ? 1 : 0; return 0; }\nstatic int j2_maps_hide_set(u64 v) { WRITE_ONCE(ksu_j2_maps_hide_enabled, v != 0); return 0; }\nstatic const struct ksu_feature_handler j2_maps_hide_handler = {\n    .feature_id = KSU_FEATURE_MAPS_HIDE,\n    .name = \"maps_hide\",\n    .get_handler = j2_maps_hide_get,\n    .set_handler = j2_maps_hide_set,\n};\nstatic int j2_hosts_redirect_get(u64 *v) { *v = READ_ONCE(ksu_j2_hosts_redirect_enabled) ? 1 : 0; return 0; }\nstatic int j2_hosts_redirect_set(u64 v) { WRITE_ONCE(ksu_j2_hosts_redirect_enabled, v != 0); return 0; }\nstatic const struct ksu_feature_handler j2_hosts_redirect_handler = {\n    .feature_id = KSU_FEATURE_HOSTS_REDIRECT,\n    .name = \"hosts_redirect\",\n    .get_handler = j2_hosts_redirect_get,\n    .set_handler = j2_hosts_redirect_set,\n};\nstatic int j2_stealth_vfs_get(u64 *v) { *v = READ_ONCE(ksu_j2_stealth_vfs_enabled) ? 1 : 0; return 0; }\nstatic int j2_stealth_vfs_set(u64 v) { WRITE_ONCE(ksu_j2_stealth_vfs_enabled, v != 0); return 0; }\nstatic const struct ksu_feature_handler j2_stealth_vfs_handler = {\n    .feature_id = KSU_FEATURE_STEALTH_VFS,\n    .name = \"stealth_vfs\",\n    .get_handler = j2_stealth_vfs_get,\n    .set_handler = j2_stealth_vfs_set,\n};\n\nvoid __init ksu_kernel_umount_init(void)\n{\n    ksu_register_feature_handler(&j2_avc_spoof_handler);\n    ksu_register_feature_handler(&j2_mount_hide_handler);\n    ksu_register_feature_handler(&j2_maps_hide_handler);\n    ksu_register_feature_handler(&j2_hosts_redirect_handler);\n    ksu_register_feature_handler(&j2_stealth_vfs_handler);", 1),
+              ("BakaSU/kernel/feature/kernel_umount.c",
+               "void __exit ksu_kernel_umount_exit(void)\n{",
+               "void __exit ksu_kernel_umount_exit(void)\n{\n    ksu_unregister_feature_handler(KSU_FEATURE_AVC_SPOOF);\n    ksu_unregister_feature_handler(KSU_FEATURE_MOUNT_HIDE);\n    ksu_unregister_feature_handler(KSU_FEATURE_MAPS_HIDE);\n    ksu_unregister_feature_handler(KSU_FEATURE_HOSTS_REDIRECT);\n    ksu_unregister_feature_handler(KSU_FEATURE_STEALTH_VFS);", 1),
+              ("security/selinux/avc.c",
+               '#include "avc.h"\n',
+               '#include "avc.h"\n\n#ifdef CONFIG_KSU\nextern void ksu_j2_avc_spoof(u32 *ssid, u32 *tsid);\n#endif\n', 1),
+              ("security/selinux/avc.c",
+               "\tif ((a->type == LSM_AUDIT_DATA_INODE) &&\n\t    (flags & MAY_NOT_BLOCK))\n\t\treturn -ECHILD;\n\n\tsad.tclass = tclass;\n",
+               "\tif ((a->type == LSM_AUDIT_DATA_INODE) &&\n\t    (flags & MAY_NOT_BLOCK))\n\t\treturn -ECHILD;\n\n#ifdef CONFIG_KSU\n\tksu_j2_avc_spoof(&ssid, &tsid);\n#endif\n\n\tsad.tclass = tclass;\n", 1),
+              ("fs/proc_namespace.c",
+               '#include "internal.h"\n',
+               '#include "internal.h"\n\n#ifdef CONFIG_KSU\nextern bool ksu_j2_should_hide_mnt_parts(const struct vfsmount *mnt, const char *devname, struct dentry *mntpoint);\n#endif\n', 1),
+              ("fs/proc_namespace.c",
+               "static int show_vfsmnt(struct seq_file *m, struct vfsmount *mnt)\n{\n\tstruct mount *r = real_mount(mnt);\n\tint err = 0;\n\tstruct path mnt_path = { .dentry = mnt->mnt_root, .mnt = mnt };\n\tstruct super_block *sb = mnt_path.dentry->d_sb;\n",
+               "static int show_vfsmnt(struct seq_file *m, struct vfsmount *mnt)\n{\n\tstruct mount *r = real_mount(mnt);\n\tint err = 0;\n\tstruct path mnt_path = { .dentry = mnt->mnt_root, .mnt = mnt };\n\tstruct super_block *sb = mnt_path.dentry->d_sb;\n\n#ifdef CONFIG_KSU\n\tif (ksu_j2_should_hide_mnt_parts(mnt, r->mnt_devname, r->mnt_mountpoint))\n\t\treturn 0;\n#endif\n", 1),
+              ("fs/proc_namespace.c",
+               "static int show_mountinfo(struct seq_file *m, struct vfsmount *mnt)\n{\n\tstruct proc_mounts *p = proc_mounts(m);\n\tstruct mount *r = real_mount(mnt);\n\tstruct super_block *sb = mnt->mnt_sb;\n\tstruct path mnt_path = { .dentry = mnt->mnt_root, .mnt = mnt };\n\tstruct path root = p->root;\n\tint err = 0;\n",
+               "static int show_mountinfo(struct seq_file *m, struct vfsmount *mnt)\n{\n\tstruct proc_mounts *p = proc_mounts(m);\n\tstruct mount *r = real_mount(mnt);\n\tstruct super_block *sb = mnt->mnt_sb;\n\tstruct path mnt_path = { .dentry = mnt->mnt_root, .mnt = mnt };\n\tstruct path root = p->root;\n\tint err = 0;\n\n#ifdef CONFIG_KSU\n\tif (ksu_j2_should_hide_mnt_parts(mnt, r->mnt_devname, r->mnt_mountpoint))\n\t\treturn 0;\n#endif\n", 1),
+              ("fs/proc_namespace.c",
+               "static int show_vfsstat(struct seq_file *m, struct vfsmount *mnt)\n{\n\tstruct mount *r = real_mount(mnt);\n\tstruct path mnt_path = { .dentry = mnt->mnt_root, .mnt = mnt };\n\tstruct super_block *sb = mnt_path.dentry->d_sb;\n\tint err = 0;\n",
+               "static int show_vfsstat(struct seq_file *m, struct vfsmount *mnt)\n{\n\tstruct mount *r = real_mount(mnt);\n\tstruct path mnt_path = { .dentry = mnt->mnt_root, .mnt = mnt };\n\tstruct super_block *sb = mnt_path.dentry->d_sb;\n\tint err = 0;\n\n#ifdef CONFIG_KSU\n\tif (ksu_j2_should_hide_mnt_parts(mnt, r->mnt_devname, r->mnt_mountpoint))\n\t\treturn 0;\n#endif\n", 1),
+              ("fs/proc/task_mmu.c",
+               '#include "internal.h"\n',
+               '#include "internal.h"\n\n#ifdef CONFIG_KSU\nextern bool ksu_j2_should_hide_vm_file(struct file *file);\n#endif\n', 1),
+              ("fs/proc/task_mmu.c",
+               "\tconst char *name = NULL;\n\n\tif (file) {\n",
+               "\tconst char *name = NULL;\n\n#ifdef CONFIG_KSU\n\tif (file && ksu_j2_should_hide_vm_file(file))\n\t\treturn;\n#endif\n\n\tif (file) {\n", 1),
+              ("fs/proc/task_mmu.c",
+               "\t\t.mm = vma->vm_mm,\n\t\t.private = &mss,\n\t};\n",
+               "\t\t.mm = vma->vm_mm,\n\t\t.private = &mss,\n\t};\n\n#ifdef CONFIG_KSU\n\tif (vma->vm_file && ksu_j2_should_hide_vm_file(vma->vm_file))\n\t\treturn 0;\n#endif\n", 1),
+              ("fs/open.c",
+               "#include <linux/fs.h>\n",
+               "#include <linux/fs.h>\n\n#ifdef CONFIG_KSU\nextern bool ksu_j2_should_hide_user_path(const char __user *filename);\nextern bool ksu_j2_should_hide_dpath(const struct path *path);\nextern struct filename *ksu_j2_maybe_redirect_hosts(const char __user *filename, int flags);\n#endif\n", 1),
+              ("fs/open.c",
+               "\told_cred = override_creds(override_cred);\nretry:\n\tres = user_path_at(dfd, filename, lookup_flags, &path);\n\tif (res)\n\t\tgoto out;\n",
+               "\told_cred = override_creds(override_cred);\nretry:\n#ifdef CONFIG_KSU\n\tif (ksu_j2_should_hide_user_path(filename)) {\n\t\tres = -ENOENT;\n\t\tgoto out;\n\t}\n#endif\n\tres = user_path_at(dfd, filename, lookup_flags, &path);\n\tif (res)\n\t\tgoto out;\n#ifdef CONFIG_KSU\n\tif (ksu_j2_should_hide_dpath(&path)) {\n\t\tres = -ENOENT;\n\t\tgoto out_path_release;\n\t}\n#endif\n", 1),
+              ("fs/open.c",
+               "\tif (fd)\n\t\treturn fd;\n\n\ttmp = getname(filename);\n",
+               "\tif (fd)\n\t\treturn fd;\n\n#ifdef CONFIG_KSU\n\tif (ksu_j2_should_hide_user_path(filename))\n\t\treturn -ENOENT;\n\ttmp = ksu_j2_maybe_redirect_hosts(filename, flags);\n\tif (!tmp)\n\t\ttmp = getname(filename);\n#else\n\ttmp = getname(filename);\n#endif\n", 1),
+              ("fs/open.c",
+               "\t\tif (IS_ERR(f)) {\n\t\t\tput_unused_fd(fd);\n\t\t\tfd = PTR_ERR(f);\n\t\t} else {\n\t\t\tfsnotify_open(f);\n\t\t\tfd_install(fd, f);\n\t\t}\n",
+               "\t\tif (IS_ERR(f)) {\n\t\t\tput_unused_fd(fd);\n\t\t\tfd = PTR_ERR(f);\n\t\t} else {\n#ifdef CONFIG_KSU\n\t\t\tif (tmp->uptr && ksu_j2_should_hide_dpath(&f->f_path)) {\n\t\t\t\tfput(f);\n\t\t\t\tput_unused_fd(fd);\n\t\t\t\tfd = -ENOENT;\n\t\t\t} else {\n\t\t\t\tfsnotify_open(f);\n\t\t\t\tfd_install(fd, f);\n\t\t\t}\n#else\n\t\t\tfsnotify_open(f);\n\t\t\tfd_install(fd, f);\n#endif\n\t\t}\n", 1),
+              ("fs/stat.c",
+               "#include <asm/uaccess.h>\n",
+               "#include <asm/uaccess.h>\n\n#ifdef CONFIG_KSU\nextern bool ksu_j2_should_hide_user_path(const char __user *filename);\nextern bool ksu_j2_should_hide_dpath(const struct path *path);\n#endif\n", 1),
+              ("fs/stat.c",
+               "\tif (!(flag & AT_SYMLINK_NOFOLLOW))\n\t\tlookup_flags |= LOOKUP_FOLLOW;\n\tif (flag & AT_EMPTY_PATH)\n\t\tlookup_flags |= LOOKUP_EMPTY;\nretry:\n\terror = user_path_at(dfd, filename, lookup_flags, &path);\n\tif (error)\n\t\tgoto out;\n",
+               "\tif (!(flag & AT_SYMLINK_NOFOLLOW))\n\t\tlookup_flags |= LOOKUP_FOLLOW;\n\tif (flag & AT_EMPTY_PATH)\n\t\tlookup_flags |= LOOKUP_EMPTY;\nretry:\n#ifdef CONFIG_KSU\n\tif (ksu_j2_should_hide_user_path(filename))\n\t\treturn -ENOENT;\n#endif\n\terror = user_path_at(dfd, filename, lookup_flags, &path);\n\tif (error)\n\t\tgoto out;\n#ifdef CONFIG_KSU\n\tif (ksu_j2_should_hide_dpath(&path)) {\n\t\tpath_put(&path);\n\t\treturn -ENOENT;\n\t}\n#endif\n", 1),
+              ("fs/readdir.c",
+               "#include <asm/uaccess.h>\n",
+               "#include <asm/uaccess.h>\n\n#ifdef CONFIG_KSU\nextern int ksu_j2_dir_hide_flags(struct file *file);\nextern bool ksu_j2_hide_dirent(int flags, const char *name, int namlen);\n#endif\n", 1),
+              ("fs/readdir.c",
+               "struct getdents_callback {\n\tstruct dir_context ctx;\n\tstruct linux_dirent __user * current_dir;\n\tstruct linux_dirent __user * previous;\n\tint count;\n\tint error;\n};\n",
+               "struct getdents_callback {\n\tstruct dir_context ctx;\n\tstruct linux_dirent __user * current_dir;\n\tstruct linux_dirent __user * previous;\n\tint count;\n\tint error;\n#ifdef CONFIG_KSU\n\tint j2_hide_flags;\n#endif\n};\n", 1),
+              ("fs/readdir.c",
+               "\tstruct getdents_callback * buf = (struct getdents_callback *) __buf;\n\tunsigned long d_ino;\n\tint reclen = ALIGN(offsetof(struct linux_dirent, d_name) + namlen + 2,\n\t\tsizeof(long));\n",
+               "\tstruct getdents_callback * buf = (struct getdents_callback *) __buf;\n\tunsigned long d_ino;\n\tint reclen = ALIGN(offsetof(struct linux_dirent, d_name) + namlen + 2,\n\t\tsizeof(long));\n\n#ifdef CONFIG_KSU\n\tif (unlikely(buf->j2_hide_flags && ksu_j2_hide_dirent(buf->j2_hide_flags, name, namlen)))\n\t\treturn 0;\n#endif\n", 1),
+              ("fs/readdir.c",
+               "\tstruct getdents_callback buf = {\n\t\t.ctx.actor = filldir,\n\t\t.count = count,\n\t\t.current_dir = dirent\n\t};\n\tint error;\n\n\tif (!access_ok(VERIFY_WRITE, dirent, count))\n\t\treturn -EFAULT;\n\n\tf = fdget(fd);\n\tif (!f.file)\n\t\treturn -EBADF;\n\n\terror = iterate_dir(f.file, &buf.ctx);\n",
+               "\tstruct getdents_callback buf = {\n\t\t.ctx.actor = filldir,\n\t\t.count = count,\n\t\t.current_dir = dirent\n\t};\n\tint error;\n\n\tif (!access_ok(VERIFY_WRITE, dirent, count))\n\t\treturn -EFAULT;\n\n\tf = fdget(fd);\n\tif (!f.file)\n\t\treturn -EBADF;\n\n#ifdef CONFIG_KSU\n\tbuf.j2_hide_flags = ksu_j2_dir_hide_flags(f.file);\n#endif\n\terror = iterate_dir(f.file, &buf.ctx);\n", 1),
+              ("fs/readdir.c",
+               "struct getdents_callback64 {\n\tstruct dir_context ctx;\n\tstruct linux_dirent64 __user * current_dir;\n\tstruct linux_dirent64 __user * previous;\n\tint count;\n\tint error;\n};\n",
+               "struct getdents_callback64 {\n\tstruct dir_context ctx;\n\tstruct linux_dirent64 __user * current_dir;\n\tstruct linux_dirent64 __user * previous;\n\tint count;\n\tint error;\n#ifdef CONFIG_KSU\n\tint j2_hide_flags;\n#endif\n};\n", 1),
+              ("fs/readdir.c",
+               "\tstruct getdents_callback64 * buf = (struct getdents_callback64 *) __buf;\n\tint reclen = ALIGN(offsetof(struct linux_dirent64, d_name) + namlen + 1,\n\t\tsizeof(u64));\n",
+               "\tstruct getdents_callback64 * buf = (struct getdents_callback64 *) __buf;\n\tint reclen = ALIGN(offsetof(struct linux_dirent64, d_name) + namlen + 1,\n\t\tsizeof(u64));\n\n#ifdef CONFIG_KSU\n\tif (unlikely(buf->j2_hide_flags && ksu_j2_hide_dirent(buf->j2_hide_flags, name, namlen)))\n\t\treturn 0;\n#endif\n", 1),
+              ("fs/readdir.c",
+               "\tstruct getdents_callback64 buf = {\n\t\t.ctx.actor = filldir64,\n\t\t.count = count,\n\t\t.current_dir = dirent\n\t};\n\tint error;\n\n\tif (!access_ok(VERIFY_WRITE, dirent, count))\n\t\treturn -EFAULT;\n\n\tf = fdget(fd);\n\tif (!f.file)\n\t\treturn -EBADF;\n\n\terror = iterate_dir(f.file, &buf.ctx);\n",
+               "\tstruct getdents_callback64 buf = {\n\t\t.ctx.actor = filldir64,\n\t\t.count = count,\n\t\t.current_dir = dirent\n\t};\n\tint error;\n\n\tif (!access_ok(VERIFY_WRITE, dirent, count))\n\t\treturn -EFAULT;\n\n\tf = fdget(fd);\n\tif (!f.file)\n\t\treturn -EBADF;\n\n#ifdef CONFIG_KSU\n\tbuf.j2_hide_flags = ksu_j2_dir_hide_flags(f.file);\n#endif\n\terror = iterate_dir(f.file, &buf.ctx);\n", 1),
               ("drivers/input/input.c",
                '\t\t\t\tDTSI_TO;\n\t\t\t\tif (err) {\n\t\t\t\t\tpr_debug("Failed to get [%d] param table property\\n", i);\n\t\t\t\t}\n',
                '\t\t\t\tDTSI_TO;\n\t\t\t\tif (err) {\n\t\t\t\t\tpr_debug("Failed to get [%d] param table property\\n", i);\n\t\t\t\t}\n#ifdef CONFIG_ARCH_MTK_PROJECT\n\t\t\t\tif (dt_infor->param_tables[i].cpu_freq > 819000)\n\t\t\t\t\tdt_infor->param_tables[i].cpu_freq = 819000;\n\t\t\t\tif (dt_infor->param_tables[i].core_num_lock > 2)\n\t\t\t\t\tdt_infor->param_tables[i].core_num_lock = 2;\n\t\t\t\tif (dt_infor->param_tables[i].head_time > 120)\n\t\t\t\t\tdt_infor->param_tables[i].head_time = 120;\n\t\t\t\tif (dt_infor->param_tables[i].tail_time > 100)\n\t\t\t\t\tdt_infor->param_tables[i].tail_time = 100;\n#endif\n', 1),
@@ -543,7 +2798,7 @@ jobs:
             --disable KSU_DISABLE_MANAGER \
             --disable KSU_DISABLE_POLICY \
             --disable KSU_DEBUG \
-            --disable KSU_TOOLKIT_SUPPORT \
+            --enable KSU_TOOLKIT_SUPPORT \
             --disable ANDROID_BINDER_IPC_32BIT \
             --enable CPU_FREQ_GOV_CONSERVATIVE \
             --disable DEFAULT_FIOPS \
@@ -606,6 +2861,7 @@ jobs:
           ! grep -q "^CONFIG_KSU_TRACEPOINT_HOOK=y" out/.config
           ! grep -q "^CONFIG_USB_ANDROID_SAMSUNG_COMPOSITE=y" out/.config
           grep -q "^CONFIG_KSU_MULTI_MANAGER_SUPPORT=y" out/.config
+          grep -q "^CONFIG_KSU_TOOLKIT_SUPPORT=y" out/.config
 
           # Pre-install sanitised UAPI headers into out/usr for BakaSU preinit runner
           make O=out ARCH=arm SUBARCH=arm CROSS_COMPILE="${CROSS_COMPILE}" headers_install INSTALL_HDR_PATH="$(pwd)/out/usr"
