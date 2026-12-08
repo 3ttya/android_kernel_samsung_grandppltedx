@@ -1,10 +1,10 @@
-name: Build J2 Prime (SM-G532G) Enhanced 3.18.22 Kernel + BakaSU
+name: Build J2 Prime (SM-G532G) Enhanced 3.18.22 Kernel + AttyaSU
 
 on:
   workflow_dispatch:
     inputs:
       build_manager:
-        description: "Build matching armeabi-v7a BakaSU Manager APK (auto-aligns official signature check)"
+        description: "Build matching armeabi-v7a AttyaSU Manager APK (auto-aligns official signature check)"
         required: false
         default: true
         type: boolean
@@ -35,8 +35,8 @@ on:
 
 jobs:
   build-manager:
-    name: Build BakaSU Manager (armeabi-v7a + Embedded ReZygisk & Mountify)
-    needs: [build-rezygisk, build-mountify]
+    name: Build AttyaSU Manager (armeabi-v7a + Embedded ReZygisk, Mountify & TEESimulator)
+    needs: [build-rezygisk, build-mountify, build-teesimulator]
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_manager }}
     runs-on: ubuntu-latest
     outputs:
@@ -48,7 +48,7 @@ jobs:
           rm -rf bakasu
           git clone https://github.com/Baka-SU/BakaSU.git bakasu
 
-      - name: Download ReZygisk & Mountify ZIPs for embedding in ksud
+      - name: Download ReZygisk, Mountify & TEESimulator ZIPs for embedding in ksud
         uses: actions/download-artifact@v4
         with:
           path: bakasu/tmp-embedded
@@ -56,15 +56,18 @@ jobs:
       - name: Place embedded module ZIPs into ksud assets
         run: |
           RZ_ZIP=$(find bakasu/tmp-embedded/ReZygisk-armeabi-v7a -type f -name "*.zip" | head -n 1)
-          MF_ZIP=$(find bakasu/tmp-embedded/Mountify-BakaSU-ARM32 -type f -name "*.zip" | head -n 1)
+          MF_ZIP=$(find bakasu/tmp-embedded/Mountify-AttyaSU-ARM32 -type f -name "*.zip" | head -n 1)
+          TS_ZIP=$(find bakasu/tmp-embedded/TEESimulator-RS-armeabi-v7a -type f -name "*.zip" | head -n 1)
           test -s "$RZ_ZIP"
           test -s "$MF_ZIP"
+          test -s "$TS_ZIP"
           mkdir -p bakasu/userspace/ksud/bin/arm
           cp -f "$RZ_ZIP" bakasu/userspace/ksud/bin/arm/rezygisk.zip
           cp -f "$MF_ZIP" bakasu/userspace/ksud/bin/arm/mountify.zip
-          ls -lh bakasu/userspace/ksud/bin/arm/rezygisk.zip bakasu/userspace/ksud/bin/arm/mountify.zip
+          cp -f "$TS_ZIP" bakasu/userspace/ksud/bin/arm/teesimulator.zip
+          ls -lh bakasu/userspace/ksud/bin/arm/rezygisk.zip bakasu/userspace/ksud/bin/arm/mountify.zip bakasu/userspace/ksud/bin/arm/teesimulator.zip
 
-      - name: Patch BakaSU features, Bootloop Guard & Manager enhancements
+      - name: Patch AttyaSU features, Bootloop Guard & Manager enhancements
         working-directory: bakasu
         run: |
           python3 - <<'PY'
@@ -266,9 +269,10 @@ jobs:
               "pub fn list_modules() -> Result<()> {\n",
               "pub fn provision_embedded(force: bool) -> Result<()> {\n"
               "    ensure_boot_completed()?;\n"
-              "    let items: [(&str, &str, &str); 2] = [\n"
+              "    let items: [(&str, &str, &str); 3] = [\n"
               '        ("rezygisk", "rezygisk.zip", "/data/adb/ksu/.j2_rezygisk_provisioned"),\n'
               '        ("mountify_j2p", "mountify.zip", "/data/adb/ksu/.j2_mountify_provisioned"),\n'
+              '        ("tricky_store", "teesimulator.zip", "/data/adb/ksu/.j2_teesimulator_provisioned"),\n'
               "    ];\n"
               "    for (mod_id, asset_name, marker_path) in items {\n"
               "        let live_dir = Path::new(defs::MODULE_DIR).join(mod_id);\n"
@@ -302,7 +306,7 @@ jobs:
               "userspace/ksud/src/android/cli.rs",
               "    /// list all modules\n    List,\n",
               "    /// list all modules\n    List,\n\n"
-              "    /// Provision embedded ReZygisk & Mountify modules from ksud binary\n"
+              "    /// Provision embedded ReZygisk, Mountify & TEESimulator modules from ksud binary\n"
               "    ProvisionEmbedded {\n"
               "        /// Force reinstall even if previously provisioned\n"
               "        #[arg(long, default_value_t = false)]\n"
@@ -433,12 +437,12 @@ jobs:
           patch_once(
               "manager/app/src/main/java/org/bakasu/bakasu/ui/screen/main/SettingsPage.kt",
               "fun SettingsPage(",
-              "private fun runRootCapture(cli: KsuCliRepository, cmd: String): Pair<Boolean, String> {\n"
+              "internal fun runRootCapture(cli: KsuCliRepository, cmd: String): Pair<Boolean, String> {\n"
               "    val res = cli.getRootShell(true).newJob().add(cmd).exec()\n"
               "    val text = (res.out + res.err).joinToString(\"\\n\").trim()\n"
               "    return res.isSuccess to text\n"
               "}\n\n"
-              "private fun readKsuFeatureFlag(cli: KsuCliRepository, name: String, defaultVal: Boolean = true): Boolean {\n"
+              "internal fun readKsuFeatureFlag(cli: KsuCliRepository, name: String, defaultVal: Boolean = true): Boolean {\n"
               "    val (ok, txt) = runRootCapture(cli, \"/data/adb/ksud feature get $name 2>/dev/null\")\n"
               "    if (!ok) return defaultVal\n"
               "    return when {\n"
@@ -465,7 +469,12 @@ jobs:
               "        var selinuxStatus by remember { mutableStateOf(\"Checking...\") }\n"
               "        var bootGuardStatus by remember { mutableStateOf(\"Checking...\") }\n"
               "        var toolDialogTitle by remember { mutableStateOf<String?>(null) }\n"
-              "        var toolDialogBody by remember { mutableStateOf(\"\") }\n\n"
+              "        var toolDialogBody by remember { mutableStateOf(\"\") }\n"
+              "        var showTeeDialog by remember { mutableStateOf(false) }\n"
+              "        var teeSummary by remember { mutableStateOf(\"Checking...\") }\n"
+              "        var teeAutofill by remember { mutableStateOf(true) }\n"
+              "        var teeBootMode by remember { mutableStateOf(\"auto\") }\n"
+              "        var teeTargetPreview by remember { mutableStateOf(\"\") }\n\n"
               "        LaunchedEffect(Unit) {\n"
               "            withContext(Dispatchers.IO) {\n"
               "                avcSpoofEnabled = readKsuFeatureFlag(ksuCli, \"avc_spoof\", true)\n"
@@ -621,10 +630,10 @@ jobs:
               "                            SettingsJumpPageWidget(\n"
               "                                icon = Icons.TwoTone.Save,\n"
               "                                title = \"Backup Allowlist & Modules\",\n"
-              "                                description = \"Archive /data/adb/{ksu,modules} to /sdcard/Download/bakasu-backup.tar.gz\",\n"
+              "                                description = \"Archive /data/adb/{ksu,modules} to /sdcard/Download/attyasu-backup.tar.gz\",\n"
               "                                onClick = {\n"
               "                                    scope.launch(Dispatchers.IO) {\n"
-              "                                        val (ok, out) = runRootCapture(ksuCli, \"mkdir -p /sdcard/Download && tar -czf /sdcard/Download/bakasu-backup.tar.gz -C /data/adb ksu modules romcloak 2>&1 && ls -lh /sdcard/Download/bakasu-backup.tar.gz\")\n"
+              "                                        val (ok, out) = runRootCapture(ksuCli, \"mkdir -p /sdcard/Download && tar -czf /sdcard/Download/attyasu-backup.tar.gz -C /data/adb ksu modules romcloak 2>&1 && ls -lh /sdcard/Download/attyasu-backup.tar.gz\")\n"
               "                                        withContext(Dispatchers.Main) {\n"
               "                                            toolDialogTitle = if (ok) \"Backup Saved\" else \"Backup Warning\"\n"
               "                                            toolDialogBody = out.ifEmpty { \"Done\" }\n"
@@ -637,10 +646,10 @@ jobs:
               "                            SettingsJumpPageWidget(\n"
               "                                icon = Icons.TwoTone.Restore,\n"
               "                                title = \"Restore Allowlist & Modules\",\n"
-              "                                description = \"Restore /sdcard/Download/bakasu-backup.tar.gz into /data/adb\",\n"
+              "                                description = \"Restore /sdcard/Download/attyasu-backup.tar.gz into /data/adb\",\n"
               "                                onClick = {\n"
               "                                    scope.launch(Dispatchers.IO) {\n"
-              "                                        val (ok, out) = runRootCapture(ksuCli, \"test -f /sdcard/Download/bakasu-backup.tar.gz && tar -xzf /sdcard/Download/bakasu-backup.tar.gz -C /data/adb && echo 'Restored! Reboot recommended.' || echo 'Backup file not found'\")\n"
+              "                                        val (ok, out) = runRootCapture(ksuCli, \"BK=/sdcard/Download/attyasu-backup.tar.gz; [ -f \\$BK ] || BK=/sdcard/Download/bakasu-backup.tar.gz; test -f \\$BK && tar -xzf \\$BK -C /data/adb && echo 'Restored! Reboot recommended.' || echo 'Backup file not found'\")\n"
               "                                        withContext(Dispatchers.Main) {\n"
               "                                            toolDialogTitle = if (ok) \"Restore Complete\" else \"Restore Failed\"\n"
               "                                            toolDialogBody = out.ifEmpty { \"Done\" }\n"
@@ -686,14 +695,42 @@ jobs:
               "                        item {\n"
               "                            SettingsJumpPageWidget(\n"
               "                                icon = Icons.TwoTone.Security,\n"
-              "                                title = \"Install Embedded ReZygisk & Mountify\",\n"
-              "                                description = \"Extract & stage built-in ReZygisk + Mountify modules from Manager\",\n"
+              "                                title = \"Install Embedded ReZygisk, Mountify & TEESimulator\",\n"
+              "                                description = \"Extract & stage built-in ReZygisk, Mountify + TEESimulator-RS\",\n"
               "                                onClick = {\n"
               "                                    scope.launch(Dispatchers.IO) {\n"
               "                                        val (ok, out) = runRootCapture(ksuCli, \"/data/adb/ksud module provision-embedded --force 2>&1\")\n"
               "                                        withContext(Dispatchers.Main) {\n"
               "                                            toolDialogTitle = if (ok) \"Modules Staged (Reboot Needed)\" else \"Provisioning Error\"\n"
-              "                                            toolDialogBody = out.ifEmpty { \"Staged ReZygisk & Mountify. Reboot to activate.\" }\n"
+              "                                            toolDialogBody = out.ifEmpty { \"Staged ReZygisk, Mountify & TEESimulator. Reboot to activate.\" }\n"
+              "                                        }\n"
+              "                                    }\n"
+              "                                },\n"
+              "                            )\n"
+              "                        }\n"
+              "                        item {\n"
+              "                            SettingsJumpPageWidget(\n"
+              "                                icon = Icons.TwoTone.VerifiedUser,\n"
+              "                                title = \"TEESimulator Scope & Keybox Control\",\n"
+              "                                description = \"Manage keybox.xml, boot_props_mode & target.txt app scope\",\n"
+              "                                onClick = {\n"
+              "                                    showTeeDialog = true\n"
+              "                                    scope.launch(Dispatchers.IO) {\n"
+              "                                        val (_, info) = runRootCapture(\n"
+              "                                            ksuCli,\n"
+              "                                            \"PID=\\$(pidof TEESimulator 2>/dev/null); \" +\n"
+              "                                                \"KB=\\$(if [ -f /data/adb/tricky_store/keybox.xml ]; then if grep -q 'Software Attestation' /data/adb/tricky_store/keybox.xml 2>/dev/null; then echo 'AOSP-SW'; else echo 'Custom-HW'; fi; else echo 'Missing'; fi); \" +\n"
+              "                                                \"CNT=\\$(grep -ce '^[^#[:space:]]' /data/adb/tricky_store/target.txt 2>/dev/null | head -n1); [ -n \\\"\\$CNT\\\" ] || CNT=0; \" +\n"
+              "                                                \"echo \\\"Daemon: \\${PID:-Stopped} | Keybox: \\$KB | Targets: \\$CNT\\\"\",\n"
+              "                                        )\n"
+              "                                        val (_, af) = runRootCapture(ksuCli, \"[ ! -f /data/adb/tricky_store/.no_autofill ] && echo 1 || echo 0\")\n"
+              "                                        val (_, bm) = runRootCapture(ksuCli, \"cat /data/adb/tricky_store/boot_props_mode 2>/dev/null || echo auto\")\n"
+              "                                        val (_, tgt) = runRootCapture(ksuCli, \"head -n 30 /data/adb/tricky_store/target.txt 2>/dev/null\")\n"
+              "                                        withContext(Dispatchers.Main) {\n"
+              "                                            teeSummary = info.ifEmpty { \"Not installed yet\" }\n"
+              "                                            teeAutofill = af.trim() == \"1\"\n"
+              "                                            teeBootMode = bm.trim().ifEmpty { \"auto\" }\n"
+              "                                            teeTargetPreview = tgt.ifEmpty { \"(empty)\" }\n"
               "                                        }\n"
               "                                    }\n"
               "                                },\n"
@@ -701,8 +738,630 @@ jobs:
               "                        }\n"
               "                        item(visible = homeState.systemStatus.lkmMode == true && !homeState.systemStatus.isLateLoadMode) {\n",
           )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/screen/main/SettingsPage.kt",
+              "        if (toolDialogTitle != null) {\n",
+              "        if (showTeeDialog) {\n"
+              "            AlertDialog(\n"
+              "                onDismissRequest = { showTeeDialog = false },\n"
+              "                title = { Text(\"TEESimulator-RS Control\") },\n"
+              "                text = {\n"
+              "                    Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {\n"
+              "                        Text(teeSummary, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)\n"
+              "                        Text(\"Boot Props Mode: $teeBootMode | Auto-fill: ${if (teeAutofill) \"ON\" else \"OFF\"}\", style = MaterialTheme.typography.bodySmall)\n"
+              "                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {\n"
+              "                            TextButton(onClick = {\n"
+              "                                val next = !teeAutofill\n"
+              "                                teeAutofill = next\n"
+              "                                scope.launch(Dispatchers.IO) {\n"
+              "                                    val cmd = if (next) \"rm -f /data/adb/tricky_store/.no_autofill\" else \"mkdir -p /data/adb/tricky_store && touch /data/adb/tricky_store/.no_autofill\"\n"
+              "                                    runRootCapture(ksuCli, cmd)\n"
+              "                                }\n"
+              "                            }) { Text(if (teeAutofill) \"Disable Autofill\" else \"Enable Autofill\") }\n"
+              "                            TextButton(onClick = {\n"
+              "                                val nextMode = if (teeBootMode == \"force\") \"auto\" else \"force\"\n"
+              "                                teeBootMode = nextMode\n"
+              "                                scope.launch(Dispatchers.IO) {\n"
+              "                                    runRootCapture(ksuCli, \"mkdir -p /data/adb/tricky_store && printf '%s' '$nextMode' > /data/adb/tricky_store/boot_props_mode\")\n"
+              "                                }\n"
+              "                            }) { Text(\"Props: ${teeBootMode.uppercase()}\") }\n"
+              "                        }\n"
+              "                        TextButton(onClick = {\n"
+              "                            scope.launch(Dispatchers.IO) {\n"
+              "                                val syncCmd = \"R=/data/adb/tricky_store; mkdir -p \\$R && touch \\$R/target.txt && T=\\$R/.t.tmp; cp -f \\$R/target.txt \\$T; for p in com.google.android.gsf \\$(pm list packages -3 2>/dev/null | sed 's/^package://'); do [ -n \\\"\\$p\\\" ] && ! grep -qxF \\\"\\$p\\\" \\$T && ! grep -qxF \\\"\\${p}!\\\" \\$T && ! grep -qxF \\\"\\${p}?\\\" \\$T && printf '%s\\\\n' \\\"\\$p\\\" >> \\$T; done; chmod 644 \\$T && mv -f \\$T \\$R/target.txt; wc -l < \\$R/target.txt; head -n 30 \\$R/target.txt\"\n"
+              "                                val (_, out) = runRootCapture(ksuCli, syncCmd)\n"
+              "                                withContext(Dispatchers.Main) {\n"
+              "                                    teeTargetPreview = out\n"
+              "                                    Toast.makeText(context, \"Synced targets\", Toast.LENGTH_SHORT).show()\n"
+              "                                }\n"
+              "                            }\n"
+              "                        }) { Text(\"Sync User Apps to target.txt Now\") }\n"
+              "                        Text(\"Targets (top 30):\\n$teeTargetPreview\", style = MaterialTheme.typography.bodySmall)\n"
+              "                    }\n"
+              "                },\n"
+              "                confirmButton = {\n"
+              "                    TextButton(onClick = { showTeeDialog = false }) { Text(\"Close\") }\n"
+              "                },\n"
+              "            )\n"
+              "        }\n\n"
+              "        if (toolDialogTitle != null) {\n",
+          )
 
-          print("All BakaSU userspace + Manager patches applied cleanly!")
+          # 6. Modern AMOLED Cyber Stealth Default Theme (ThemeRepository.kt + Theme.kt) & Quick Studio
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/data/theme/ThemeRepository.kt",
+              "    fun loadThemeMode(): Boolean? = when (settings.getString(\"theme_mode\", \"system\")) {\n",
+              "    fun loadThemeMode(): Boolean? = when (settings.getString(\"theme_mode\", \"dark\")) {\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/data/theme/ThemeRepository.kt",
+              "    fun defaultSeedColor(): Int = monetCompatColorSource.seedColor()\n\n"
+              "    fun saveDynamicColorState(enabled: Boolean) {\n"
+              "        settings.putBoolean(\"use_dynamic_color\", enabled)\n"
+              "    }\n\n"
+              "    fun loadDynamicColorState(): Boolean = settings.getBoolean(\"use_dynamic_color\", true)\n",
+              "    fun defaultSeedColor(): Int = if (loadDynamicColorState()) {\n"
+              "        monetCompatColorSource.seedColor()\n"
+              "    } else {\n"
+              "        0xFF00C896.toInt()\n"
+              "    }\n\n"
+              "    fun saveDynamicColorState(enabled: Boolean) {\n"
+              "        settings.putBoolean(\"use_dynamic_color\", enabled)\n"
+              "    }\n\n"
+              "    fun loadDynamicColorState(): Boolean = settings.getBoolean(\"use_dynamic_color\", false)\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/data/theme/ThemeRepository.kt",
+              "        val styleName = settings.getString(\n"
+              "            \"dynamic_palette_style\",\n"
+              "            PaletteStyle.TonalSpot.name,\n"
+              "        )\n"
+              "        val storedStyle = PaletteStyle.entries\n"
+              "            .find { it.name == styleName }\n"
+              "            ?: PaletteStyle.TonalSpot\n",
+              "        val styleName = settings.getString(\n"
+              "            \"dynamic_palette_style\",\n"
+              "            PaletteStyle.Vibrant.name,\n"
+              "        )\n"
+              "        val storedStyle = PaletteStyle.entries\n"
+              "            .find { it.name == styleName }\n"
+              "            ?: PaletteStyle.Vibrant\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/theme/Theme.kt",
+              "    var dynamicPaletteStyle by mutableStateOf(PaletteStyle.TonalSpot)\n",
+              "    var dynamicPaletteStyle by mutableStateOf(PaletteStyle.Vibrant)\n"
+              "    var useAmoledBlack by mutableStateOf(true)\n"
+              "    var hideHomeClutter by mutableStateOf(true)\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/theme/Theme.kt",
+              "    var bottomBarStyle by mutableStateOf(BottomBarStyle.MATERIAL3_EXPRESSIVE)\n",
+              "    var bottomBarStyle by mutableStateOf(BottomBarStyle.FLOATING)\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/theme/Theme.kt",
+              "        themeConfig.bottomBarStyle = BottomBarStyle.fromOrdinal(settings.getInt(\"bottom_bar_style\", 0))\n",
+              "        themeConfig.bottomBarStyle = BottomBarStyle.fromOrdinal(settings.getInt(\"bottom_bar_style\", BottomBarStyle.FLOATING.ordinal))\n"
+              "        themeConfig.useAmoledBlack = settings.getBoolean(\"j2p_amoled_black\", true)\n"
+              "        themeConfig.hideHomeClutter = settings.getBoolean(\"j2p_hide_clutter\", true)\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/theme/Theme.kt",
+              "    return dynamicColorScheme(\n"
+              "        seedColor = Color(seedColor),\n"
+              "        isDark = darkTheme,\n"
+              "        style = themeConfig.dynamicPaletteStyle,\n"
+              "        specVersion = themeConfig.dynamicColorSpec,\n"
+              "    )\n",
+              "    val baseScheme = dynamicColorScheme(\n"
+              "        seedColor = Color(seedColor),\n"
+              "        isDark = darkTheme,\n"
+              "        style = themeConfig.dynamicPaletteStyle,\n"
+              "        specVersion = themeConfig.dynamicColorSpec,\n"
+              "    )\n"
+              "    return if (darkTheme && themeConfig.useAmoledBlack) {\n"
+              "        baseScheme.copy(\n"
+              "            background = Color(0xFF05070A),\n"
+              "            surface = Color(0xFF090D12),\n"
+              "            surfaceDim = Color(0xFF05070A),\n"
+              "            surfaceBright = Color(0xFF1A222E),\n"
+              "            surfaceContainerLowest = Color(0xFF070A0F),\n"
+              "            surfaceContainerLow = Color(0xFF0D1219),\n"
+              "            surfaceContainer = Color(0xFF121923),\n"
+              "            surfaceContainerHigh = Color(0xFF18222F),\n"
+              "            surfaceContainerHighest = Color(0xFF202C3C),\n"
+              "            outlineVariant = Color(0xFF253244),\n"
+              "        )\n"
+              "    } else {\n"
+              "        baseScheme\n"
+              "    }\n",
+          )
+
+          # 7. Modern Bento Grid Home Dashboard + Live Stealth Readiness + Quick Theme Studio (HomePage.kt)
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/screen/main/HomePage.kt",
+              "import androidx.compose.foundation.layout.Spacer\n",
+              "import androidx.compose.foundation.BorderStroke\n"
+              "import androidx.compose.foundation.background\n"
+              "import androidx.compose.foundation.clickable\n"
+              "import androidx.compose.foundation.layout.Box\n"
+              "import androidx.compose.foundation.layout.IntrinsicSize\n"
+              "import androidx.compose.foundation.layout.Row\n"
+              "import androidx.compose.foundation.layout.Spacer\n"
+              "import androidx.compose.foundation.layout.fillMaxHeight\n"
+              "import androidx.compose.foundation.shape.CircleShape\n"
+              "import androidx.compose.foundation.shape.RoundedCornerShape\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/screen/main/HomePage.kt",
+              "import androidx.compose.material.icons.twotone.Tune\n",
+              "import androidx.compose.material.icons.twotone.AdminPanelSettings\n"
+              "import androidx.compose.material.icons.twotone.Check\n"
+              "import androidx.compose.material.icons.twotone.Palette\n"
+              "import androidx.compose.material.icons.twotone.Refresh\n"
+              "import androidx.compose.material.icons.twotone.Tune\n"
+              "import androidx.compose.material.icons.twotone.VerifiedUser\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/screen/main/HomePage.kt",
+              "import androidx.compose.material3.TopAppBarScrollBehavior\n",
+              "import androidx.compose.material3.AlertDialog\n"
+              "import androidx.compose.material3.FilledTonalButton\n"
+              "import androidx.compose.material3.OutlinedButton\n"
+              "import androidx.compose.material3.Surface\n"
+              "import androidx.compose.material3.Switch\n"
+              "import androidx.compose.material3.TextButton\n"
+              "import androidx.compose.material3.TopAppBarScrollBehavior\n"
+              "import androidx.compose.ui.Alignment\n"
+              "import androidx.compose.ui.draw.clip\n"
+              "import androidx.compose.ui.text.font.FontWeight\n"
+              "import androidx.compose.ui.text.style.TextOverflow\n"
+              "import com.materialkolor.PaletteStyle\n"
+              "import org.bakasu.bakasu.data.AppSettingsRepository\n"
+              "import org.bakasu.bakasu.data.shell.KsuCliRepository\n"
+              "import org.bakasu.bakasu.data.theme.ThemeRepository\n"
+              "import org.bakasu.bakasu.ui.screen.BottomBarDestination\n"
+              "import org.bakasu.bakasu.ui.theme.BottomBarStyle\n"
+              "import org.bakasu.bakasu.ui.util.LocalHandlePageChange\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/screen/main/HomePage.kt",
+              "fun HomePage(\n    bottomPadding: Dp,\n) {\n",
+              "private data class J2ThemePreset(\n"
+              "    val label: String,\n"
+              "    val seedColor: Int,\n"
+              "    val style: PaletteStyle,\n"
+              "    val dynamic: Boolean = false,\n"
+              ")\n\n"
+              "private data class J2StealthSnapshot(\n"
+              "    val rezygisk: String = \"...\",\n"
+              "    val teeSim: String = \"...\",\n"
+              "    val romCloak: String = \"...\",\n"
+              "    val mountify: String = \"...\",\n"
+              "    val keybox: String = \"...\",\n"
+              "    val selinux: String = \"...\",\n"
+              "    val targetCount: String = \"0\",\n"
+              ")\n\n"
+              "private val J2ThemePresets = listOf(\n"
+              "    J2ThemePreset(\"Emerald Stealth\", 0xFF00C896.toInt(), PaletteStyle.Vibrant),\n"
+              "    J2ThemePreset(\"Cyber Violet\", 0xFF9D7BFF.toInt(), PaletteStyle.Expressive),\n"
+              "    J2ThemePreset(\"Obsidian Crimson\", 0xFFFF4D6D.toInt(), PaletteStyle.Vibrant),\n"
+              "    J2ThemePreset(\"Ocean Cobalt\", 0xFF3B82F6.toInt(), PaletteStyle.TonalSpot),\n"
+              "    J2ThemePreset(\"Solar Amber\", 0xFFF59E0B.toInt(), PaletteStyle.Vibrant),\n"
+              "    J2ThemePreset(\"Wallpaper Monet\", 0xFF00C896.toInt(), PaletteStyle.TonalSpot, dynamic = true),\n"
+              ")\n\n"
+              "@Composable\n"
+              "private fun BentoCountTile(\n"
+              "    title: String,\n"
+              "    count: Int,\n"
+              "    subtitle: String,\n"
+              "    icon: androidx.compose.ui.graphics.vector.ImageVector,\n"
+              "    containerColor: Color,\n"
+              "    contentColor: Color,\n"
+              "    modifier: Modifier = Modifier,\n"
+              "    onClick: () -> Unit,\n"
+              ") {\n"
+              "    Surface(\n"
+              "        modifier = modifier\n"
+              "            .clip(RoundedCornerShape(20.dp))\n"
+              "            .clickable(onClick = onClick),\n"
+              "        shape = RoundedCornerShape(20.dp),\n"
+              "        color = containerColor.copy(alpha = 0.85f),\n"
+              "        contentColor = contentColor,\n"
+              "        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),\n"
+              "    ) {\n"
+              "        Column(\n"
+              "            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),\n"
+              "            verticalArrangement = Arrangement.spacedBy(6.dp),\n"
+              "        ) {\n"
+              "            Row(\n"
+              "                modifier = Modifier.fillMaxWidth(),\n"
+              "                horizontalArrangement = Arrangement.SpaceBetween,\n"
+              "                verticalAlignment = Alignment.CenterVertically,\n"
+              "            ) {\n"
+              "                Text(title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)\n"
+              "                Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp))\n"
+              "            }\n"
+              "            Text(\n"
+              "                text = count.toString(),\n"
+              "                style = MaterialTheme.typography.headlineMedium,\n"
+              "                fontWeight = FontWeight.Bold,\n"
+              "            )\n"
+              "            Text(\n"
+              "                text = subtitle,\n"
+              "                style = MaterialTheme.typography.labelSmall,\n"
+              "                color = contentColor.copy(alpha = 0.78f),\n"
+              "                maxLines = 1,\n"
+              "                overflow = TextOverflow.Ellipsis,\n"
+              "            )\n"
+              "        }\n"
+              "    }\n"
+              "}\n\n"
+              "@Composable\n"
+              "private fun StealthChipPill(\n"
+              "    label: String,\n"
+              "    value: String,\n"
+              "    active: Boolean,\n"
+              "    modifier: Modifier = Modifier,\n"
+              ") {\n"
+              "    val bg = if (active) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f) else MaterialTheme.colorScheme.surfaceContainerHigh\n"
+              "    val fg = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant\n"
+              "    Surface(\n"
+              "        modifier = modifier,\n"
+              "        shape = RoundedCornerShape(14.dp),\n"
+              "        color = bg,\n"
+              "        contentColor = fg,\n"
+              "        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),\n"
+              "    ) {\n"
+              "        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {\n"
+              "            Text(label, style = MaterialTheme.typography.labelSmall, color = fg.copy(alpha = 0.75f), maxLines = 1, overflow = TextOverflow.Ellipsis)\n"
+              "            Text(value, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)\n"
+              "        }\n"
+              "    }\n"
+              "}\n\n"
+              "@Composable\n"
+              "private fun StealthReadinessCard(\n"
+              "    snap: J2StealthSnapshot,\n"
+              "    onMaxStealth: () -> Unit,\n"
+              "    onBalanced: () -> Unit,\n"
+              "    onOpenThemeStudio: () -> Unit,\n"
+              "    onRefresh: () -> Unit,\n"
+              ") {\n"
+              "    Surface(\n"
+              "        modifier = Modifier.fillMaxWidth(),\n"
+              "        shape = RoundedCornerShape(22.dp),\n"
+              "        color = MaterialTheme.colorScheme.surfaceContainerLow,\n"
+              "        contentColor = MaterialTheme.colorScheme.onSurface,\n"
+              "        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),\n"
+              "    ) {\n"
+              "        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {\n"
+              "            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {\n"
+              "                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {\n"
+              "                    Icon(Icons.TwoTone.VerifiedUser, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))\n"
+              "                    Text(\"Stealth & TEE Shield\", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)\n"
+              "                }\n"
+              "                TopBarIconPill(onClick = onRefresh) {\n"
+              "                    Icon(Icons.TwoTone.Refresh, contentDescription = \"Refresh\", modifier = Modifier.size(18.dp))\n"
+              "                }\n"
+              "            }\n"
+              "            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {\n"
+              "                StealthChipPill(\"Zygisk\", snap.rezygisk, snap.rezygisk == \"ReZygisk\", Modifier.weight(1f))\n"
+              "                StealthChipPill(\"TEESim\", snap.teeSim, snap.teeSim.startsWith(\"Active\"), Modifier.weight(1f))\n"
+              "                StealthChipPill(\"RomCloak\", snap.romCloak, snap.romCloak == \"Active\", Modifier.weight(1f))\n"
+              "            }\n"
+              "            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {\n"
+              "                StealthChipPill(\"Mountify\", snap.mountify, snap.mountify == \"Ready\", Modifier.weight(1f))\n"
+              "                StealthChipPill(\"SELinux\", snap.selinux, snap.selinux == \"Enforcing\", Modifier.weight(1f))\n"
+              "                StealthChipPill(\"Targets\", \"${snap.targetCount} (${snap.keybox})\", snap.keybox != \"Missing\", Modifier.weight(1f))\n"
+              "            }\n"
+              "            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {\n"
+              "                FilledTonalButton(onClick = onMaxStealth, modifier = Modifier.weight(1f)) {\n"
+              "                    Text(\"Max Stealth\", maxLines = 1, overflow = TextOverflow.Ellipsis)\n"
+              "                }\n"
+              "                OutlinedButton(onClick = onBalanced, modifier = Modifier.weight(1f)) {\n"
+              "                    Text(\"Balanced\", maxLines = 1, overflow = TextOverflow.Ellipsis)\n"
+              "                }\n"
+              "                OutlinedButton(onClick = onOpenThemeStudio) {\n"
+              "                    Icon(Icons.TwoTone.Palette, contentDescription = \"Theme\", modifier = Modifier.size(16.dp))\n"
+              "                }\n"
+              "            }\n"
+              "        }\n"
+              "    }\n"
+              "}\n\n"
+              "fun HomePage(\n    bottomPadding: Dp,\n) {\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/screen/main/HomePage.kt",
+              "    val loadingDialog = rememberLoadingDialog()\n    val scope = rememberCoroutineScope()\n",
+              "    val loadingDialog = rememberLoadingDialog()\n"
+              "    val scope = rememberCoroutineScope()\n"
+              "    val themeConfig = koinInject<ThemeConfig>()\n"
+              "    val themeRepo = koinInject<ThemeRepository>()\n"
+              "    val appSettings = koinInject<AppSettingsRepository>()\n"
+              "    val ksuCli = koinInject<KsuCliRepository>()\n"
+              "    val handlePageChange = LocalHandlePageChange.current\n"
+              "    var showThemeStudio by remember { mutableStateOf(false) }\n"
+              "    var stealthTick by remember { mutableStateOf(0) }\n"
+              "    var stealthSnap by remember { mutableStateOf(J2StealthSnapshot()) }\n\n"
+              "    LaunchedEffect(uiState.systemStatus.isRootAvailable, stealthTick) {\n"
+              "        if (uiState.systemStatus.isRootAvailable) {\n"
+              "            withContext(Dispatchers.IO) {\n"
+              "                val cmd = \"RZ=\\$([ -d /data/adb/modules/rezygisk ] && [ ! -f /data/adb/modules/rezygisk/disable ] && echo ReZygisk || echo Off); \" +\n"
+              "                    \"TSPID=\\$(pidof TEESimulator 2>/dev/null); TS=\\$(if [ -n \\\"\\$TSPID\\\" ]; then echo Active; elif [ -d /data/adb/modules/tricky_store ]; then echo Staged; else echo Off; fi); \" +\n"
+              "                    \"RC=\\$([ -d /data/adb/modules/romcloak_j2p ] && [ ! -f /data/adb/modules/romcloak_j2p/disable ] && echo Active || echo Off); \" +\n"
+              "                    \"MF=\\$([ -d /data/adb/modules/mountify_j2p ] && [ ! -f /data/adb/modules/mountify_j2p/disable ] && echo Ready || echo Off); \" +\n"
+              "                    \"KB=\\$(if [ ! -f /data/adb/tricky_store/keybox.xml ]; then echo Missing; elif grep -q 'Software Attestation' /data/adb/tricky_store/keybox.xml 2>/dev/null; then echo SW; else echo HW; fi); \" +\n"
+              "                    \"SE=\\$(getenforce 2>/dev/null || echo ?); \" +\n"
+              "                    \"TC=\\$(grep -ce '^[^#[:space:]]' /data/adb/tricky_store/target.txt 2>/dev/null | head -n1); [ -n \\\"\\$TC\\\" ] || TC=0; \" +\n"
+              "                    \"echo \\\"\\$RZ|\\$TS|\\$RC|\\$MF|\\$KB|\\$SE|\\$TC\\\"\"\n"
+              "                val (_, out) = runRootCapture(ksuCli, cmd)\n"
+              "                val parts = out.trim().split(\"|\")\n"
+              "                if (parts.size >= 7) {\n"
+              "                    withContext(Dispatchers.Main) {\n"
+              "                        stealthSnap = J2StealthSnapshot(\n"
+              "                            rezygisk = parts[0],\n"
+              "                            teeSim = parts[1],\n"
+              "                            romCloak = parts[2],\n"
+              "                            mountify = parts[3],\n"
+              "                            keybox = parts[4],\n"
+              "                            selinux = parts[5],\n"
+              "                            targetCount = parts[6],\n"
+              "                        )\n"
+              "                    }\n"
+              "                }\n"
+              "            }\n"
+              "        }\n"
+              "    }\n\n"
+              "    if (showThemeStudio) {\n"
+              "        AlertDialog(\n"
+              "            onDismissRequest = { showThemeStudio = false },\n"
+              "            title = { Text(\"Quick Theme Studio\") },\n"
+              "            text = {\n"
+              "                Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {\n"
+              "                    Text(\"Color Presets\", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)\n"
+              "                    J2ThemePresets.forEach { preset ->\n"
+              "                        val selected = (themeConfig.useDynamicColor == preset.dynamic) && (preset.dynamic || themeConfig.seedColor == preset.seedColor)\n"
+              "                        Surface(\n"
+              "                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).clickable {\n"
+              "                                themeRepo.saveDynamicColorState(preset.dynamic)\n"
+              "                                themeConfig.useDynamicColor = preset.dynamic\n"
+              "                                if (!preset.dynamic) {\n"
+              "                                    themeRepo.saveSeedColor(preset.seedColor)\n"
+              "                                    themeConfig.seedColor = preset.seedColor\n"
+              "                                    themeRepo.saveThemeMode(true)\n"
+              "                                    themeConfig.forceDarkMode = true\n"
+              "                                }\n"
+              "                                val compat = themeRepo.saveDynamicPaletteStyle(preset.style, themeConfig.dynamicColorSpec)\n"
+              "                                themeConfig.dynamicPaletteStyle = compat\n"
+              "                            },\n"
+              "                            shape = RoundedCornerShape(14.dp),\n"
+              "                            color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,\n"
+              "                        ) {\n"
+              "                            Row(\n"
+              "                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),\n"
+              "                                horizontalArrangement = Arrangement.SpaceBetween,\n"
+              "                                verticalAlignment = Alignment.CenterVertically,\n"
+              "                            ) {\n"
+              "                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {\n"
+              "                                    Box(modifier = Modifier.size(20.dp).clip(CircleShape).background(Color(preset.seedColor)))\n"
+              "                                    Text(preset.label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)\n"
+              "                                }\n"
+              "                                if (selected) Icon(Icons.TwoTone.Check, contentDescription = null, modifier = Modifier.size(18.dp))\n"
+              "                            }\n"
+              "                        }\n"
+              "                    }\n"
+              "                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {\n"
+              "                        Text(\"True AMOLED Black\", style = MaterialTheme.typography.bodyMedium)\n"
+              "                        Switch(checked = themeConfig.useAmoledBlack, onCheckedChange = {\n"
+              "                            themeConfig.useAmoledBlack = it\n"
+              "                            appSettings.putBoolean(\"j2p_amoled_black\", it)\n"
+              "                        })\n"
+              "                    }\n"
+              "                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {\n"
+              "                        Text(\"Floating Pill Nav Bar\", style = MaterialTheme.typography.bodyMedium)\n"
+              "                        Switch(checked = themeConfig.bottomBarStyle == BottomBarStyle.FLOATING, onCheckedChange = {\n"
+              "                            val st = if (it) BottomBarStyle.FLOATING else BottomBarStyle.MATERIAL3_EXPRESSIVE\n"
+              "                            themeConfig.bottomBarStyle = st\n"
+              "                            appSettings.putInt(\"bottom_bar_style\", st.ordinal)\n"
+              "                        })\n"
+              "                    }\n"
+              "                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {\n"
+              "                        Text(\"Clean Minimal Home\", style = MaterialTheme.typography.bodyMedium)\n"
+              "                        Switch(checked = themeConfig.hideHomeClutter, onCheckedChange = {\n"
+              "                            themeConfig.hideHomeClutter = it\n"
+              "                            appSettings.putBoolean(\"j2p_hide_clutter\", it)\n"
+              "                        })\n"
+              "                    }\n"
+              "                }\n"
+              "            },\n"
+              "            dismissButton = {\n"
+              "                TextButton(onClick = {\n"
+              "                    showThemeStudio = false\n"
+              "                    navigator.push(Route.ThemeSettings)\n"
+              "                }) { Text(\"Full Studio\") }\n"
+              "            },\n"
+              "            confirmButton = {\n"
+              "                TextButton(onClick = { showThemeStudio = false }) { Text(\"Done\") }\n"
+              "            },\n"
+              "        )\n"
+              "    }\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/screen/main/HomePage.kt",
+              "        topBar = {\n"
+              "            TopBar(\n"
+              "                uiState = uiState,\n"
+              "                onReboot = { viewModel.dispatch(HomeUiAction.Reboot(it)) },\n"
+              "                scrollBehavior = scrollBehavior,\n"
+              "            )\n"
+              "        },\n",
+              "        topBar = {\n"
+              "            TopBar(\n"
+              "                uiState = uiState,\n"
+              "                onReboot = { viewModel.dispatch(HomeUiAction.Reboot(it)) },\n"
+              "                onOpenThemeStudio = { showThemeStudio = true },\n"
+              "                scrollBehavior = scrollBehavior,\n"
+              "            )\n"
+              "        },\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/screen/main/HomePage.kt",
+              "            Spacer(modifier = Modifier.height(10.dp))\n"
+              "            ManagerUpdateCard(uiState.stableManagerUpdate)\n",
+              "            Spacer(modifier = Modifier.height(12.dp))\n"
+              "            if (uiState.systemStatus.isFullFeatured) {\n"
+              "                Row(\n"
+              "                    modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),\n"
+              "                    horizontalArrangement = Arrangement.spacedBy(12.dp),\n"
+              "                ) {\n"
+              "                    BentoCountTile(\n"
+              "                        title = \"Superuser\",\n"
+              "                        count = uiState.systemInfo.superuserCount,\n"
+              "                        subtitle = \"Granted apps\",\n"
+              "                        icon = Icons.TwoTone.AdminPanelSettings,\n"
+              "                        containerColor = MaterialTheme.colorScheme.secondaryContainer,\n"
+              "                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,\n"
+              "                        modifier = Modifier.weight(1f).fillMaxHeight(),\n"
+              "                        onClick = { handlePageChange(1) },\n"
+              "                    )\n"
+              "                    BentoCountTile(\n"
+              "                        title = \"Modules\",\n"
+              "                        count = uiState.systemInfo.moduleCount,\n"
+              "                        subtitle = \"Tap to manage\",\n"
+              "                        icon = Icons.TwoTone.Extension,\n"
+              "                        containerColor = MaterialTheme.colorScheme.tertiaryContainer,\n"
+              "                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,\n"
+              "                        modifier = Modifier.weight(1f).fillMaxHeight(),\n"
+              "                        onClick = { handlePageChange(2) },\n"
+              "                    )\n"
+              "                }\n"
+              "                Spacer(modifier = Modifier.height(12.dp))\n"
+              "            }\n"
+              "            if (uiState.systemStatus.isRootAvailable) {\n"
+              "                StealthReadinessCard(\n"
+              "                    snap = stealthSnap,\n"
+              "                    onMaxStealth = {\n"
+              "                        scope.launch(Dispatchers.IO) {\n"
+              "                            val maxCmd = \"for f in kernel_umount avc_spoof mount_hide maps_hide hosts_redirect stealth_vfs; do /data/adb/ksud feature set \\$f 1; done; /data/adb/ksud feature save; setenforce 1 2>/dev/null\"\n"
+              "                            runRootCapture(ksuCli, maxCmd)\n"
+              "                            withContext(Dispatchers.Main) {\n"
+              "                                stealthTick++\n"
+              "                                Toast.makeText(context, \"Max Stealth & Enforcing active\", Toast.LENGTH_SHORT).show()\n"
+              "                            }\n"
+              "                        }\n"
+              "                    },\n"
+              "                    onBalanced = {\n"
+              "                        scope.launch(Dispatchers.IO) {\n"
+              "                            val balCmd = \"/data/adb/ksud feature set avc_spoof 1; /data/adb/ksud feature set mount_hide 1; /data/adb/ksud feature set maps_hide 1; /data/adb/ksud feature set stealth_vfs 0; /data/adb/ksud feature save\"\n"
+              "                            runRootCapture(ksuCli, balCmd)\n"
+              "                            withContext(Dispatchers.Main) {\n"
+              "                                stealthTick++\n"
+              "                                Toast.makeText(context, \"Balanced Stealth active\", Toast.LENGTH_SHORT).show()\n"
+              "                            }\n"
+              "                        }\n"
+              "                    },\n"
+              "                    onOpenThemeStudio = { showThemeStudio = true },\n"
+              "                    onRefresh = { stealthTick++ },\n"
+              "                )\n"
+              "                Spacer(modifier = Modifier.height(12.dp))\n"
+              "            }\n"
+              "            ManagerUpdateCard(uiState.stableManagerUpdate)\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/screen/main/HomePage.kt",
+              "            // 链接卡片\n"
+              "            if (!uiState.isSimpleMode) {\n"
+              "                DonateCard(uiState.showHomeCardIcons)\n"
+              "                LearnMoreCard(uiState.showHomeCardIcons)\n"
+              "            }\n",
+              "            // 链接卡片\n"
+              "            if (!uiState.isSimpleMode && !themeConfig.hideHomeClutter) {\n"
+              "                DonateCard(uiState.showHomeCardIcons)\n"
+              "                LearnMoreCard(uiState.showHomeCardIcons)\n"
+              "            }\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/screen/main/HomePage.kt",
+              "private fun TopBar(\n"
+              "    uiState: HomeUiState,\n"
+              "    onReboot: (String) -> Unit,\n"
+              "    scrollBehavior: TopAppBarScrollBehavior? = null,\n"
+              ") {\n"
+              "    val navigator = LocalNavigator.current\n\n"
+              "    AppTopAppBar(\n"
+              "        title = {\n"
+              "            Text(\n"
+              "                text = stringResource(R.string.app_name),\n"
+              "            )\n"
+              "        },\n"
+              "        actions = {\n",
+              "private fun TopBar(\n"
+              "    uiState: HomeUiState,\n"
+              "    onReboot: (String) -> Unit,\n"
+              "    onOpenThemeStudio: () -> Unit,\n"
+              "    scrollBehavior: TopAppBarScrollBehavior? = null,\n"
+              ") {\n"
+              "    val navigator = LocalNavigator.current\n\n"
+              "    AppTopAppBar(\n"
+              "        title = {\n"
+              "            Text(\n"
+              "                text = \"AttyaSU\",\n"
+              "            )\n"
+              "        },\n"
+              "        actions = {\n"
+              "            TopBarIconPill(onClick = onOpenThemeStudio) {\n"
+              "                Icon(\n"
+              "                    imageVector = Icons.TwoTone.Palette,\n"
+              "                    contentDescription = \"Theme Studio\",\n"
+              "                )\n"
+              "            }\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/screen/main/HomePage.kt",
+              "                            0 -> \"(${stringResource(R.string.app_name)})\"\n",
+              "                            0 -> \"(AttyaSU)\"\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/ui/screen/about/About.kt",
+              "                    Text(\n"
+              "                        modifier = Modifier,\n"
+              "                        text = stringResource(id = R.string.app_name),\n"
+              "                        style = MaterialTheme.typography.titleMedium,\n"
+              "                    )\n",
+              "                    Text(\n"
+              "                        modifier = Modifier,\n"
+              "                        text = \"AttyaSU\",\n"
+              "                        style = MaterialTheme.typography.titleMedium,\n"
+              "                    )\n",
+          )
+          patch_once(
+              "manager/build.gradle.kts",
+              "extra[\"defaultManagerAppName\"] = if (extra[\"isPrBuild\"] == true) \"BakaSU PR\" else \"BakaSU\"\n",
+              "extra[\"defaultManagerAppName\"] = if (extra[\"isPrBuild\"] == true) \"AttyaSU PR\" else \"AttyaSU\"\n",
+          )
+          patch_once(
+              "manager/app/build.gradle.kts",
+              "        \"BakaSU_${managerVersionName}_$managerVersionCode\",\n",
+              "        \"AttyaSU_${managerVersionName}_$managerVersionCode\",\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/data/logging/BugreportDataSource.kt",
+              "        pw.println(\"BakaSU: $ksuKernelFull\")\n",
+              "        pw.println(\"AttyaSU: $ksuKernelFull\")\n",
+          )
+          patch_once(
+              "manager/app/src/main/java/org/bakasu/bakasu/di/AppModules.kt",
+              "                        .header(\"User-Agent\", \"BakaSU/${BuildConfig.VERSION_CODE}\")\n",
+              "                        .header(\"User-Agent\", \"AttyaSU/${BuildConfig.VERSION_CODE}\")\n",
+          )
+          patch_once(
+              "userspace/ksud/src/banner.rs",
+              "    logo_printer.convert(\"BakaSU\").unwrap().to_string()\n",
+              "    logo_printer.convert(\"AttyaSU\").unwrap().to_string()\n",
+          )
+
+          print("All AttyaSU userspace + Manager patches applied cleanly!")
           PY
 
       - name: Setup Java 21
@@ -734,9 +1393,9 @@ jobs:
             ~/.cargo/bin/cargo-ndk
             bakasu/userspace/ksuinit/target
             bakasu/userspace/ksud/target
-          key: bakasu-armv7-${{ hashFiles('bakasu/userspace/ksuinit/Cargo.lock', 'bakasu/userspace/ksud/Cargo.lock') }}
+          key: attyasu-armv7-${{ hashFiles('bakasu/userspace/ksuinit/Cargo.lock', 'bakasu/userspace/ksud/Cargo.lock') }}
           restore-keys: |
-            bakasu-armv7-
+            attyasu-armv7-
 
       - name: Build ksuinit + ksud (armv7)
         working-directory: bakasu
@@ -787,7 +1446,7 @@ jobs:
               -validity 10000 \
               -storepass "$KS_PASS" \
               -keypass "$KS_PASS" \
-              -dname "CN=BakaSU-J2Prime" \
+              -dname "CN=AttyaSU-J2Prime" \
               -storetype JKS \
               -keystore sign-key.jks
             SIGN_KEYSTORE_FILE="sign-key.jks"
@@ -863,7 +1522,7 @@ jobs:
           fi
 
           {
-            echo "### BakaSU Manager (armeabi-v7a) Signature"
+            echo "### AttyaSU Manager (armeabi-v7a) Signature"
             echo "- \`KSU_EXPECTED_SIZE\`: \`$SIZE_HEX_KERN\` (\`ksud debug get-sign\`: \`$SIZE_HEX_KSUD\`, $SIZE_DEC bytes)"
             echo "- \`KSU_EXPECTED_HASH\`: \`$HASH\`"
             if [ "$SPOOF_ENABLED" = "true" ]; then
@@ -910,10 +1569,10 @@ jobs:
             --strip
           ls -lh dist/*.apk
 
-      - name: Upload BakaSU Manager APK
+      - name: Upload AttyaSU Manager APK
         uses: actions/upload-artifact@v4
         with:
-          name: BakaSU-Manager-armeabi-v7a
+          name: AttyaSU-Manager-armeabi-v7a
           path: bakasu/dist/*.apk
 
   build-romcloak:
@@ -1132,7 +1791,9 @@ jobs:
           PY
 
           cat <<'CPP' > romcloak-build/src/RomCloak.cpp
+          #ifndef _GNU_SOURCE
           #define _GNU_SOURCE
+          #endif
           #include <jni.h>
           #include <dlfcn.h>
           #include <link.h>
@@ -2066,7 +2727,7 @@ jobs:
                       return;
                   }
                   uint32_t flags = api->getFlags();
-                  if (flags & (zygisk::PROCESS_GRANTED_ROOT | zygisk::PROCESS_IS_MANAGER)) {
+                  if (flags & zygisk::PROCESS_GRANTED_ROOT) {
                       api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
                       return;
                   }
@@ -2205,17 +2866,18 @@ jobs:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           ANDROID_NDK: ${{ steps.setup-ndk.outputs.ndk-path }}
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+          NDK_PATH: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
           export PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
           if grep -qE '^release:' Makefile; then
-            make release ARCHS="armeabi-v7a"
+            make release ARCHS="armeabi-v7a" NDK_PATH="$NDK_PATH"
           else
-            make ARCHS="armeabi-v7a"
+            make ARCHS="armeabi-v7a" NDK_PATH="$NDK_PATH"
           fi
           mkdir -p dist-rezygisk
           find . -maxdepth 4 -type f -name "*.zip" ! -path "./dist-rezygisk/*" -exec cp -f {} dist-rezygisk/ \;
           if [ -z "$(ls -A dist-rezygisk)" ] && grep -qE '^zip:' Makefile; then
-            make zip ARCHS="armeabi-v7a"
+            make zip ARCHS="armeabi-v7a" NDK_PATH="$NDK_PATH"
             find . -maxdepth 4 -type f -name "*.zip" ! -path "./dist-rezygisk/*" -exec cp -f {} dist-rezygisk/ \;
           fi
           test -n "$(ls -A dist-rezygisk)"
@@ -2232,7 +2894,7 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_manager }}
     runs-on: ubuntu-latest
     steps:
-      - name: Package Mountify BakaSU ARM32 Metamodule ZIP
+      - name: Package Mountify AttyaSU ARM32 Metamodule ZIP
         run: |
           rm -rf mountify-build
           mkdir -p mountify-build/mod
@@ -2243,13 +2905,13 @@ jobs:
           version=v1.0-j2p
           versionCode=100
           author=Antigravity-J2P
-          description=BakaSU metamodule staging enabled modules into tmpfs and mounting single-lowerdir OverlayFS (Linux 3.18.22 compatible) with ksud kernel umount registration.
+          description=AttyaSU metamodule staging enabled modules into tmpfs and mounting single-lowerdir OverlayFS (Linux 3.18.22 compatible) with ksud kernel umount registration.
           metamodule=1
           PROP
 
           cat <<'CUST' > mountify-build/mod/customize.sh
           SKIPUNZIP=0
-          ui_print "- Installing Mountify BakaSU Metamodule (Linux 3.18.22 ARM32)..."
+          ui_print "- Installing Mountify AttyaSU Metamodule (Linux 3.18.22 ARM32)..."
           if grep -qw overlay /proc/filesystems 2>/dev/null; then
             ui_print "- Kernel overlayfs support detected."
           else
@@ -2342,21 +3004,201 @@ jobs:
           python3 - <<'PY'
           import pathlib, zipfile
           mod = pathlib.Path("mountify-build/mod")
-          with zipfile.ZipFile("mountify-build/Mountify-BakaSU-ARM32.zip", "w", zipfile.ZIP_DEFLATED) as zf:
+          with zipfile.ZipFile("mountify-build/Mountify-AttyaSU-ARM32.zip", "w", zipfile.ZIP_DEFLATED) as zf:
               for p in sorted(mod.rglob("*")):
                   if p.is_file():
                       zf.write(p, p.relative_to(mod).as_posix())
-          print("Built mountify-build/Mountify-BakaSU-ARM32.zip")
+          print("Built mountify-build/Mountify-AttyaSU-ARM32.zip")
           PY
 
       - name: Upload Mountify Metamodule ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: Mountify-BakaSU-ARM32
-          path: mountify-build/Mountify-BakaSU-ARM32.zip
+          name: Mountify-AttyaSU-ARM32
+          path: mountify-build/Mountify-AttyaSU-ARM32.zip
+
+  build-teesimulator:
+    name: Build TEESimulator-RS Module (armeabi-v7a ARM32 Android 10-11+)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_manager }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Rust stable + armv7 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-linux-androideabi
+
+      - name: Cache Rust + cargo-ndk for TEESimulator-RS
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-ndk
+          key: teesim-armv7-${{ runner.os }}
+          restore-keys: teesim-armv7-
+
+      - name: Install cargo-ndk & Android SDK packages (NDK 27.3 + API 36)
+        run: |
+          command -v cargo-ndk >/dev/null 2>&1 || cargo install cargo-ndk --locked
+          ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_HOME ANDROID_SDK_ROOT="$ANDROID_HOME"
+          SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKMGR" ] || SDKMGR=$(find "$ANDROID_HOME" -name sdkmanager -type f 2>/dev/null | head -n 1)
+          test -x "$SDKMGR"
+          (yes || true) | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+          "$SDKMGR" "ndk;27.3.13750724" "platforms;android-36" "build-tools;36.0.0" "cmake;3.22.1"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Clone TEESimulator-RS & patch for armeabi-v7a + AttyaSU
+        run: |
+          rm -rf teesimulator
+          git clone --recursive https://github.com/Enginex0/TEESimulator-RS.git teesimulator
+          python3 - <<'PY'
+          import pathlib, re
+
+          root = pathlib.Path("teesimulator")
+
+          # 1. Patch app/build.gradle.kts: restrict native ABIs to armeabi-v7a & target cargo-ndk to armeabi-v7a
+          gradle_p = root / "app/build.gradle.kts"
+          g = gradle_p.read_text(encoding="utf-8")
+          assert "arm64-v8a" in g, "Expected arm64-v8a in buildRustCertgen"
+          g, n_abi = re.subn(
+              r'(\s+versionName\s*=\s*verName\s*\n)',
+              r'\1        ndk {\n            abiFilters += "armeabi-v7a"\n        }\n',
+              g,
+              count=1,
+          )
+          assert n_abi == 1, f"Expected versionName anchor in app/build.gradle.kts, got {n_abi}"
+          g, n_cargo = re.subn(
+              r'("cargo",\s*\n\s*"ndk",\s*\n\s*"-t",\s*\n\s*)"arm64-v8a"',
+              r'\1"armeabi-v7a",\n            "--platform",\n            "29"',
+              g,
+              count=1,
+          )
+          if n_cargo == 0:
+              g = g.replace('"arm64-v8a"', '"armeabi-v7a"')
+          assert '"armeabi-v7a"' in g, "Failed to switch cargo-ndk target to armeabi-v7a"
+          gradle_p.write_text(g, encoding="utf-8")
+
+          # 2. Patch module/service.sh: add /data/adb/ksu/bin to PATH (resetprop), stage libcertgen.so to runtime dir, seed defaults & autofill target.txt
+          svc_p = root / "module/service.sh"
+          svc_p.write_text(
+              '#!/system/bin/sh\n'
+              'MODDIR=${0%/*}\n'
+              'RUNTIME=/data/adb/tricky_store\n'
+              'export PATH="/data/adb/ksu/bin:$PATH"\n'
+              'cd "$MODDIR" || exit 1\n\n'
+              'mkdir -p "$RUNTIME" 2>/dev/null\n'
+              'chmod 755 "$RUNTIME" 2>/dev/null\n'
+              'if [ -f "$MODDIR/libcertgen.so" ]; then\n'
+              '  cp -f "$MODDIR/libcertgen.so" "$RUNTIME/.libcertgen.so.tmp.$$" 2>/dev/null && {\n'
+              '    chmod 755 "$RUNTIME/.libcertgen.so.tmp.$$" 2>/dev/null\n'
+              '    mv -f "$RUNTIME/.libcertgen.so.tmp.$$" "$RUNTIME/libcertgen.so" 2>/dev/null\n'
+              '    chcon u:object_r:adb_data_file:s0 "$RUNTIME/libcertgen.so" 2>/dev/null || true\n'
+              '  }\n'
+              'fi\n'
+              'for cfg in keybox.xml target.txt; do\n'
+              '  if [ ! -f "$RUNTIME/$cfg" ] && [ -f "$MODDIR/$cfg" ]; then\n'
+              '    cp -f "$MODDIR/$cfg" "$RUNTIME/$cfg" 2>/dev/null\n'
+              '    chmod 644 "$RUNTIME/$cfg" 2>/dev/null\n'
+              '  fi\n'
+              'done\n'
+              'if [ ! -f "$RUNTIME/security_patch.txt" ]; then\n'
+              '  printf "system=prop\\n" > "$RUNTIME/security_patch.txt"\n'
+              '  chmod 644 "$RUNTIME/security_patch.txt" 2>/dev/null\n'
+              'fi\n'
+              'if [ ! -f "$RUNTIME/hbk" ]; then\n'
+              '  head -c 32 /dev/urandom > "$RUNTIME/hbk" 2>/dev/null\n'
+              '  chmod 600 "$RUNTIME/hbk" 2>/dev/null\n'
+              'fi\n\n'
+              '# Fork-based supervisor for instant restart\n'
+              './supervisor ./daemon "$MODDIR" &\n\n'
+              'if [ -f "$MODDIR/diag.sh" ]; then\n'
+              '  . "$MODDIR/diag.sh"\n'
+              '  diag_setup\n'
+              'fi\n\n'
+              '# Clear logd size persist properties & auto-append third-party apps to target.txt once booted\n'
+              '(\n'
+              '  until [ "$(getprop sys.boot_completed)" = "1" ]; do\n'
+              '    sleep 1\n'
+              '  done\n'
+              '  setprop persist.logd.size ""\n'
+              '  setprop persist.logd.size.crash ""\n'
+              '  setprop persist.logd.size.system ""\n'
+              '  setprop persist.logd.size.main ""\n'
+              '  if [ ! -f "$RUNTIME/.no_autofill" ] && [ -f "$RUNTIME/target.txt" ]; then\n'
+              '    tmp_t="$RUNTIME/.target.txt.tmp.$$"\n'
+              '    cp -f "$RUNTIME/target.txt" "$tmp_t" 2>/dev/null && {\n'
+              '      added=0\n'
+              '      for pkg in com.google.android.gsf $(pm list packages -3 2>/dev/null | sed "s/^package://"); do\n'
+              '        [ -z "$pkg" ] && continue\n'
+              '        if ! grep -qxF "$pkg" "$tmp_t" 2>/dev/null && ! grep -qxF "${pkg}!" "$tmp_t" 2>/dev/null && ! grep -qxF "${pkg}?" "$tmp_t" 2>/dev/null; then\n'
+              '          printf "%s\\n" "$pkg" >> "$tmp_t"\n'
+              '          added=1\n'
+              '        fi\n'
+              '      done\n'
+              '      if [ "$added" -eq 1 ]; then\n'
+              '        chmod 644 "$tmp_t" 2>/dev/null\n'
+              '        mv -f "$tmp_t" "$RUNTIME/target.txt" 2>/dev/null\n'
+              '      else\n'
+              '        rm -f "$tmp_t"\n'
+              '      fi\n'
+              '    }\n'
+              '  fi\n'
+              ') &\n',
+              encoding="utf-8",
+          )
+
+          # 3. Patch module/sepolicy.rule for AttyaSU SELinux Enforcing compatibility
+          sep_p = root / "module/sepolicy.rule"
+          sep_txt = sep_p.read_text(encoding="utf-8")
+          extra_sep = (
+              "\nallow keystore adb_data_file dir { search getattr open read }\n"
+              "allow keystore adb_data_file sock_file { read write getattr }\n"
+              "allow keystore system_file file { execute getattr read }\n"
+          )
+          if "adb_data_file dir" not in sep_txt:
+              sep_p.write_text(sep_txt.rstrip() + "\n" + extra_sep.lstrip(), encoding="utf-8")
+
+          print("Patched TEESimulator-RS cleanly for armeabi-v7a + AttyaSU!")
+          PY
+          sh -n teesimulator/module/service.sh
+          sh -n teesimulator/module/customize.sh
+
+      - name: Build TEESimulator-RS armeabi-v7a release ZIP
+        working-directory: teesimulator
+        run: |
+          chmod +x ./gradlew
+          ./gradlew zipRelease --no-daemon -Porg.gradle.parallel=true -Dorg.gradle.jvmargs=-Xmx2048m
+          python3 - <<'PY'
+          import pathlib, zipfile
+          zips = sorted(pathlib.Path("out").glob("*Release*.zip"))
+          assert zips, "No release zip built in teesimulator/out"
+          with zipfile.ZipFile(zips[0], "r") as zf:
+              names = set(zf.namelist())
+          for req in ["classes.dex", "lib/armeabi-v7a/libTEESimulator.so", "lib/armeabi-v7a/libinject.so", "lib/armeabi-v7a/libsupervisor.so", "lib/armeabi-v7a/libcertgen.so", "service.sh", "customize.sh", "module.prop"]:
+              assert req in names, f"Missing expected module entry: {req}"
+          assert not any(n.startswith("lib/arm64-v8a/") for n in names), "Unexpected arm64-v8a payload!"
+          print(f"Verified TEESimulator-RS ARM32 ZIP: {zips[0]} ({zips[0].stat().st_size:,} bytes)")
+          PY
+          ls -lh out/
+
+      - name: Upload TEESimulator-RS ARM32 Module ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: TEESimulator-RS-armeabi-v7a
+          path: teesimulator/out/TEESimulator-RS-*-Release.zip
 
   build-kernel:
-    name: Build 3.18.22 Kernel + BakaSU Manual Hooks
+    name: Build 3.18.22 Kernel + AttyaSU Manual Hooks
     needs: build-manager
     if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-22.04
@@ -2391,7 +3233,7 @@ jobs:
           git clone https://github.com/Baka-SU/BakaSU.git kernel-src/BakaSU
           ln -sfn ../BakaSU/kernel kernel-src/drivers/kernelsu
 
-      - name: Patch J2 Prime fixes, BakaSU 3.18.22 ARM32 backports, and Manual Hooks
+      - name: Patch J2 Prime fixes, AttyaSU 3.18.22 ARM32 backports, and Manual Hooks
         working-directory: kernel-src
         run: |
           python3 - <<'PY'
@@ -2498,7 +3340,7 @@ jobs:
                "    ksu_allow(db, \"init\", \"adb_data_file\", \"dir\", ALL); // #1289\n    ksu_allow(db, \"init\", \"hal_audio_default\", \"process\", \"noatsecure\");\n    ksu_allow(db, \"init\", \"hal_camera_default\", \"process\", \"noatsecure\");\n    ksu_allow(db, \"init\", \"su\", \"process\", \"noatsecure\");\n    ksu_allow(db, \"su\", \"shell_exec\", \"file\", ALL);\n    ksu_allow(db, \"su\", \"vendor_shell_exec\", \"file\", ALL);\n", 1),
               ("BakaSU/kernel/feature/kernel_umount.c",
                "#include \"feature/sucompat.h\"\n",
-               "#include \"feature/sucompat.h\"\n#include <linux/dcache.h>\n#include <linux/fs.h>\n#include <linux/mount.h>\n#include <linux/namei.h>\n#include <linux/security.h>\n#include <linux/slab.h>\n#include \"policy/feature.h\"\n\nstatic bool ksu_j2_avc_spoof_enabled = true;\nstatic bool ksu_j2_mount_hide_enabled = true;\nstatic bool ksu_j2_maps_hide_enabled = true;\nstatic bool ksu_j2_hosts_redirect_enabled = true;\nstatic bool ksu_j2_stealth_vfs_enabled = true;\nstatic u32 j2_sid_su;\nstatic u32 j2_sid_init;\n\nstatic bool j2_ascii_ends_with(const char *s, size_t len, const char *suf)\n{\n    size_t slen = strlen(suf);\n    return len >= slen && !memcmp(s + len - slen, suf, slen);\n}\n\nstatic bool j2_strcasestr_has(const char *hay, size_t len, const char *needle)\n{\n    size_t nlen = strlen(needle);\n    size_t i, j;\n    if (!hay || !nlen || len < nlen)\n        return false;\n    for (i = 0; i <= len - nlen; i++) {\n        for (j = 0; j < nlen; j++) {\n            unsigned char a = (unsigned char)hay[i + j];\n            unsigned char b = (unsigned char)needle[j];\n            if (a >= 'A' && a <= 'Z')\n                a += 'a' - 'A';\n            if (b >= 'A' && b <= 'Z')\n                b += 'a' - 'A';\n            if (a != b)\n                break;\n        }\n        if (j == nlen)\n            return true;\n    }\n    return false;\n}\n\nstatic bool ksu_j2_should_hide_uid_raw(void)\n{\n    uid_t uid;\n    if (!ksu_boot_completed)\n        return false;\n    uid = from_kuid(&init_user_ns, current_uid());\n    if (uid < 10000)\n        return false;\n    if (uid >= 90000)\n        return true;\n    return ksu_uid_should_umount(uid);\n}\n\nbool ksu_j2_should_hide_uid(void)\n{\n    return READ_ONCE(ksu_j2_stealth_vfs_enabled) && ksu_j2_should_hide_uid_raw();\n}\nEXPORT_SYMBOL(ksu_j2_should_hide_uid);\n\nvoid ksu_j2_avc_init_sids(void)\n{\n    u32 sid = 0;\n\n    if (security_secctx_to_secid(\"u:r:su:s0\", sizeof(\"u:r:su:s0\") - 1, &sid) == 0 && sid)\n        WRITE_ONCE(j2_sid_su, sid);\n    sid = 0;\n    if (security_secctx_to_secid(\"u:r:init:s0\", sizeof(\"u:r:init:s0\") - 1, &sid) == 0 && sid)\n        WRITE_ONCE(j2_sid_init, sid);\n}\nEXPORT_SYMBOL(ksu_j2_avc_init_sids);\n\nvoid ksu_j2_avc_spoof(u32 *ssid, u32 *tsid)\n{\n    u32 su, init;\n\n    if (!READ_ONCE(ksu_j2_avc_spoof_enabled))\n        return;\n    su = READ_ONCE(j2_sid_su);\n    init = READ_ONCE(j2_sid_init);\n    if (!su || !init)\n        return;\n    if (ssid && *ssid == su)\n        *ssid = init;\n    if (tsid && *tsid == su)\n        *tsid = init;\n}\nEXPORT_SYMBOL(ksu_j2_avc_spoof);\n\nbool ksu_j2_should_hide_mnt_parts(const struct vfsmount *mnt, const char *devname, struct dentry *mntpoint)\n{\n    char *buf, *p;\n    bool hide = false;\n\n    if (!READ_ONCE(ksu_j2_mount_hide_enabled) || !ksu_j2_should_hide_uid_raw())\n        return false;\n    if (devname && (!strcmp(devname, \"KSU\") || !strcmp(devname, \"APatch\") ||\n                    !strcmp(devname, \"magisk\") || !strcmp(devname, \"mountify\") ||\n                    strstr(devname, \"/data/adb\")))\n        return true;\n    if (mnt && mnt->mnt_sb && mnt->mnt_sb->s_type && mnt->mnt_sb->s_type->name &&\n        !strcmp(mnt->mnt_sb->s_type->name, \"overlay\"))\n        return true;\n    if (!mntpoint)\n        return false;\n    buf = kmalloc(256, GFP_NOWAIT | __GFP_NOWARN);\n    if (!buf)\n        return false;\n    p = dentry_path_raw(mntpoint, buf, 256);\n    if (!IS_ERR(p) && (strstr(p, \"/adb\") || strstr(p, \"addon.d\")))\n        hide = true;\n    kfree(buf);\n    return hide;\n}\nEXPORT_SYMBOL(ksu_j2_should_hide_mnt_parts);\n\nbool ksu_j2_should_hide_vm_file(struct file *file)\n{\n    const struct dentry *d;\n    int depth = 0;\n    bool cand = false;\n    char *buf, *p;\n    bool hide = false;\n\n    if (!READ_ONCE(ksu_j2_maps_hide_enabled) || !file || !file->f_path.dentry || !ksu_j2_should_hide_uid_raw())\n        return false;\n    for (d = file->f_path.dentry; d && depth < 6; depth++) {\n        const char *pname = (const char *)d->d_name.name;\n        size_t plen = d->d_name.len;\n        if (pname && ((plen == 3 && !memcmp(pname, \"adb\", 3)) ||\n                      (plen == 7 && !memcmp(pname, \"addon.d\", 7)) ||\n                      j2_strcasestr_has(pname, plen, \"romcloak\") ||\n                      j2_strcasestr_has(pname, plen, \"zygisk\") ||\n                      j2_strcasestr_has(pname, plen, \"lsposed\") ||\n                      j2_strcasestr_has(pname, plen, \"lineage\"))) {\n            cand = true;\n            break;\n        }\n        if (!d->d_parent || d->d_parent == d)\n            break;\n        d = d->d_parent;\n    }\n    if (!cand)\n        return false;\n    buf = kmalloc(256, GFP_NOWAIT | __GFP_NOWARN);\n    if (!buf)\n        return false;\n    p = d_path(&file->f_path, buf, 256);\n    if (!IS_ERR(p)) {\n        if (strstr(p, \"/data/adb\") || strstr(p, \"/system/addon.d\") ||\n            j2_strcasestr_has(p, strlen(p), \"romcloak\") ||\n            j2_strcasestr_has(p, strlen(p), \"zygisk\") ||\n            j2_strcasestr_has(p, strlen(p), \"lsposed\") ||\n            j2_strcasestr_has(p, strlen(p), \"org.lineageos.\"))\n            hide = true;\n    }\n    kfree(buf);\n    return hide;\n}\nEXPORT_SYMBOL(ksu_j2_should_hide_vm_file);\n\nstruct filename *ksu_j2_maybe_redirect_hosts(const char __user *filename, int flags)\n{\n    char buf[32];\n    long n;\n    struct path hp;\n    struct filename *fn;\n\n    if (!READ_ONCE(ksu_j2_hosts_redirect_enabled) || !ksu_boot_completed || !filename)\n        return NULL;\n    if ((flags & O_ACCMODE) != O_RDONLY)\n        return NULL;\n    n = strncpy_from_user(buf, filename, sizeof(buf) - 1);\n    if (n <= 0 || n >= sizeof(buf) - 1)\n        return NULL;\n    buf[n] = '\\0';\n    if (strcmp(buf, \"/system/etc/hosts\") && strcmp(buf, \"/etc/hosts\"))\n        return NULL;\n    if (kern_path(\"/data/adb/hosts\", LOOKUP_FOLLOW, &hp))\n        return NULL;\n    path_put(&hp);\n    fn = getname_kernel(\"/data/adb/hosts\");\n    return IS_ERR(fn) ? NULL : fn;\n}\nEXPORT_SYMBOL(ksu_j2_maybe_redirect_hosts);\n\nstatic bool j2_match_hidden_abs(const char *abs)\n{\n    size_t len;\n    const char *base;\n\n    if (!abs || abs[0] != '/')\n        return false;\n\n    if (!strcmp(abs, \"/data/adb\") || !strncmp(abs, \"/data/adb/\", 10))\n        return true;\n    if (!strcmp(abs, \"/system/addon.d\") || !strncmp(abs, \"/system/addon.d/\", 16))\n        return true;\n\n    len = strlen(abs);\n    base = strrchr(abs, '/');\n    base = base ? (base + 1) : abs;\n\n    if (strstr(abs, \"/etc/selinux/\") && j2_ascii_ends_with(abs, len, \".cil\"))\n        return true;\n    if ((strstr(abs, \"/etc/init/\") || !strncmp(abs, \"/init.lineage\", 13)) &&\n        j2_strcasestr_has(base, strlen(base), \"lineage\"))\n        return true;\n    if (strstr(abs, \"/etc/permissions/\") &&\n        j2_strcasestr_has(base, strlen(base), \"lineage\"))\n        return true;\n\n    return false;\n}\n\nstatic bool j2_dentry_name_candidate(const struct dentry *dentry)\n{\n    const struct dentry *d;\n    int depth = 0;\n    const char *name;\n    size_t nlen;\n    if (!dentry || !dentry->d_name.name)\n        return false;\n    name = (const char *)dentry->d_name.name;\n    nlen = dentry->d_name.len;\n    if (j2_ascii_ends_with(name, nlen, \".cil\") ||\n        j2_strcasestr_has(name, nlen, \"lineage\"))\n        return true;\n    for (d = dentry; d && depth < 5; depth++) {\n        const char *pname = (const char *)d->d_name.name;\n        size_t plen = d->d_name.len;\n        if (pname && ((plen == 3 && !memcmp(pname, \"adb\", 3)) ||\n                      (plen == 7 && !memcmp(pname, \"addon.d\", 7))))\n            return true;\n        if (!d->d_parent || d->d_parent == d)\n            break;\n        d = d->d_parent;\n    }\n    return false;\n}\n\nbool ksu_j2_should_hide_user_path(const char __user *filename)\n{\n    char buf[256];\n    long n;\n\n    if (!filename || !ksu_j2_should_hide_uid())\n        return false;\n\n    n = strncpy_from_user(buf, filename, sizeof(buf) - 1);\n    if (n <= 0)\n        return false;\n    buf[n] = '\\0';\n    if (buf[0] != '/')\n        return false;\n\n    return j2_match_hidden_abs(buf);\n}\nEXPORT_SYMBOL(ksu_j2_should_hide_user_path);\n\nbool ksu_j2_should_hide_dpath(const struct path *path)\n{\n    char *buf, *p;\n    bool ret = false;\n\n    if (!path || !path->dentry || !ksu_j2_should_hide_uid())\n        return false;\n\n    if (!j2_dentry_name_candidate(path->dentry))\n        return false;\n\n    buf = kmalloc(512, GFP_KERNEL);\n    if (!buf)\n        return false;\n    p = d_path((struct path *)path, buf, 512);\n    if (!IS_ERR(p))\n        ret = j2_match_hidden_abs(p);\n    kfree(buf);\n    return ret;\n}\nEXPORT_SYMBOL(ksu_j2_should_hide_dpath);\n\nint ksu_j2_dir_hide_flags(struct file *file)\n{\n    const char *name;\n    size_t nlen;\n    char *buf, *p;\n    size_t plen;\n    int flags = 0;\n\n    if (!file || !file->f_path.dentry || !ksu_j2_should_hide_uid())\n        return 0;\n\n    name = (const char *)file->f_path.dentry->d_name.name;\n    nlen = file->f_path.dentry->d_name.len;\n    if (!((nlen == 1 && name[0] == '/') ||\n          (nlen == 4 && !memcmp(name, \"data\", 4)) ||\n          (nlen == 6 && !memcmp(name, \"system\", 6)) ||\n          (nlen == 7 && !memcmp(name, \"selinux\", 7)) ||\n          (nlen == 4 && !memcmp(name, \"init\", 4)) ||\n          (nlen == 11 && !memcmp(name, \"permissions\", 11))))\n        return 0;\n\n    buf = kmalloc(256, GFP_KERNEL);\n    if (!buf)\n        return 0;\n    p = d_path(&file->f_path, buf, 256);\n    if (!IS_ERR(p)) {\n        plen = strlen(p);\n        if (!strcmp(p, \"/data\"))\n            flags = 1;\n        else if (!strcmp(p, \"/system\"))\n            flags = 2;\n        else if (j2_ascii_ends_with(p, plen, \"/etc/selinux\"))\n            flags = 4;\n        else if (j2_ascii_ends_with(p, plen, \"/etc/init\") || !strcmp(p, \"/\"))\n            flags = 8;\n        else if (j2_ascii_ends_with(p, plen, \"/etc/permissions\"))\n            flags = 16;\n    }\n    kfree(buf);\n    return flags;\n}\nEXPORT_SYMBOL(ksu_j2_dir_hide_flags);\n\nbool ksu_j2_hide_dirent(int flags, const char *name, int namlen)\n{\n    if (!flags || !name || namlen <= 0)\n        return false;\n    if ((flags & 1) && namlen == 3 && !memcmp(name, \"adb\", 3))\n        return true;\n    if ((flags & 2) && namlen == 7 && !memcmp(name, \"addon.d\", 7))\n        return true;\n    if ((flags & 4) && j2_ascii_ends_with(name, (size_t)namlen, \".cil\"))\n        return true;\n    if ((flags & 8) && j2_strcasestr_has(name, (size_t)namlen, \"lineage\"))\n        return true;\n    if ((flags & 16) && j2_strcasestr_has(name, (size_t)namlen, \"lineage\"))\n        return true;\n    return false;\n}\nEXPORT_SYMBOL(ksu_j2_hide_dirent);\n", 1),
+               "#include \"feature/sucompat.h\"\n#include <linux/dcache.h>\n#include <linux/fs.h>\n#include <linux/mount.h>\n#include <linux/namei.h>\n#include <linux/security.h>\n#include <linux/slab.h>\n#include \"policy/feature.h\"\n\nstatic bool ksu_j2_avc_spoof_enabled = true;\nstatic bool ksu_j2_mount_hide_enabled = true;\nstatic bool ksu_j2_maps_hide_enabled = true;\nstatic bool ksu_j2_hosts_redirect_enabled = true;\nstatic bool ksu_j2_stealth_vfs_enabled = true;\nstatic u32 j2_sid_su;\nstatic u32 j2_sid_ksu;\nstatic u32 j2_sid_target;\n\nstatic bool j2_ascii_ends_with(const char *s, size_t len, const char *suf)\n{\n    size_t slen = strlen(suf);\n    return len >= slen && !memcmp(s + len - slen, suf, slen);\n}\n\nstatic bool j2_strcasestr_has(const char *hay, size_t len, const char *needle)\n{\n    size_t nlen = strlen(needle);\n    size_t i, j;\n    if (!hay || !nlen || len < nlen)\n        return false;\n    for (i = 0; i <= len - nlen; i++) {\n        for (j = 0; j < nlen; j++) {\n            unsigned char a = (unsigned char)hay[i + j];\n            unsigned char b = (unsigned char)needle[j];\n            if (a >= 'A' && a <= 'Z')\n                a += 'a' - 'A';\n            if (b >= 'A' && b <= 'Z')\n                b += 'a' - 'A';\n            if (a != b)\n                break;\n        }\n        if (j == nlen)\n            return true;\n    }\n    return false;\n}\n\nstatic bool ksu_j2_should_hide_uid_raw(void)\n{\n    uid_t uid;\n    if (!ksu_boot_completed)\n        return false;\n    uid = from_kuid(&init_user_ns, current_uid());\n    if (uid < 10000)\n        return false;\n    if (uid >= 90000)\n        return true;\n    return ksu_uid_should_umount(uid);\n}\n\nbool ksu_j2_should_hide_uid(void)\n{\n    return READ_ONCE(ksu_j2_stealth_vfs_enabled) && ksu_j2_should_hide_uid_raw();\n}\nEXPORT_SYMBOL(ksu_j2_should_hide_uid);\n\nvoid ksu_j2_avc_init_sids(void)\n{\n    u32 sid = 0;\n\n    if (security_secctx_to_secid(\"u:r:su:s0\", sizeof(\"u:r:su:s0\") - 1, &sid) == 0 && sid)\n        WRITE_ONCE(j2_sid_su, sid);\n    sid = 0;\n    if (security_secctx_to_secid(\"u:r:ksu:s0\", sizeof(\"u:r:ksu:s0\") - 1, &sid) == 0 && sid)\n        WRITE_ONCE(j2_sid_ksu, sid);\n    sid = 0;\n    if (security_secctx_to_secid(\"u:r:priv_app:s0:c512,c768\", sizeof(\"u:r:priv_app:s0:c512,c768\") - 1, &sid) == 0 && sid) {\n        WRITE_ONCE(j2_sid_target, sid);\n    } else if ((sid = 0, security_secctx_to_secid(\"u:r:priv_app:s0\", sizeof(\"u:r:priv_app:s0\") - 1, &sid) == 0 && sid)) {\n        WRITE_ONCE(j2_sid_target, sid);\n    } else if ((sid = 0, security_secctx_to_secid(\"u:r:init:s0\", sizeof(\"u:r:init:s0\") - 1, &sid) == 0 && sid)) {\n        WRITE_ONCE(j2_sid_target, sid);\n    }\n}\nEXPORT_SYMBOL(ksu_j2_avc_init_sids);\n\nvoid ksu_j2_avc_spoof(u32 *ssid, u32 *tsid)\n{\n    u32 su, ksu, target;\n\n    if (!READ_ONCE(ksu_j2_avc_spoof_enabled))\n        return;\n    su = READ_ONCE(j2_sid_su);\n    ksu = READ_ONCE(j2_sid_ksu);\n    target = READ_ONCE(j2_sid_target);\n    if (!target)\n        return;\n    if (ssid && ((su && *ssid == su) || (ksu && *ssid == ksu)))\n        *ssid = target;\n    if (tsid && ((su && *tsid == su) || (ksu && *tsid == ksu)))\n        *tsid = target;\n}\nEXPORT_SYMBOL(ksu_j2_avc_spoof);\n\nstatic bool j2_has_hidden_mnt_marker(const char *p)\n{\n    size_t len;\n    if (!p || !*p)\n        return false;\n    len = strlen(p);\n    return strstr(p, \"/adb\") || strstr(p, \"addon.d\") ||\n           j2_strcasestr_has(p, len, \"kernelsu\") ||\n           j2_strcasestr_has(p, len, \"magisk\") ||\n           j2_strcasestr_has(p, len, \"zygisk\") ||\n           j2_strcasestr_has(p, len, \"romcloak\") ||\n           j2_strcasestr_has(p, len, \"debug_ramdisk\");\n}\n\nbool ksu_j2_should_hide_mnt_parts(const struct vfsmount *mnt, const char *devname, struct dentry *mntpoint)\n{\n    char *buf, *p;\n    bool hide = false;\n\n    if (!READ_ONCE(ksu_j2_mount_hide_enabled) || !ksu_j2_should_hide_uid_raw())\n        return false;\n    if (devname && (!strcmp(devname, \"KSU\") || !strcmp(devname, \"APatch\") ||\n                    !strcmp(devname, \"magisk\") || !strcmp(devname, \"mountify\") ||\n                    j2_has_hidden_mnt_marker(devname)))\n        return true;\n    if (mnt && mnt->mnt_sb && mnt->mnt_sb->s_type && mnt->mnt_sb->s_type->name &&\n        !strcmp(mnt->mnt_sb->s_type->name, \"overlay\"))\n        return true;\n    buf = kmalloc(256, GFP_NOWAIT | __GFP_NOWARN);\n    if (!buf)\n        return false;\n    if (mntpoint) {\n        p = dentry_path_raw(mntpoint, buf, 256);\n        if (!IS_ERR(p) && j2_has_hidden_mnt_marker(p))\n            hide = true;\n    }\n    if (!hide && mnt && mnt->mnt_root && !IS_ROOT(mnt->mnt_root)) {\n        p = dentry_path_raw(mnt->mnt_root, buf, 256);\n        if (!IS_ERR(p) && j2_has_hidden_mnt_marker(p))\n            hide = true;\n    }\n    kfree(buf);\n    return hide;\n}\nEXPORT_SYMBOL(ksu_j2_should_hide_mnt_parts);\n\nbool ksu_j2_should_hide_vm_file(struct file *file)\n{\n    const struct dentry *d;\n    int depth = 0;\n    bool cand = false;\n    char *buf, *p;\n    bool hide = false;\n\n    if (!READ_ONCE(ksu_j2_maps_hide_enabled) || !file || !file->f_path.dentry || !ksu_j2_should_hide_uid_raw())\n        return false;\n    for (d = file->f_path.dentry; d && depth < 6; depth++) {\n        const char *pname = (const char *)d->d_name.name;\n        size_t plen = d->d_name.len;\n        if (pname && ((plen == 3 && !memcmp(pname, \"adb\", 3)) ||\n                      (plen == 7 && !memcmp(pname, \"addon.d\", 7)) ||\n                      j2_strcasestr_has(pname, plen, \"romcloak\") ||\n                      j2_strcasestr_has(pname, plen, \"zygisk\") ||\n                      j2_strcasestr_has(pname, plen, \"lsposed\") ||\n                      j2_strcasestr_has(pname, plen, \"lineage\"))) {\n            cand = true;\n            break;\n        }\n        if (!d->d_parent || d->d_parent == d)\n            break;\n        d = d->d_parent;\n    }\n    if (!cand)\n        return false;\n    buf = kmalloc(256, GFP_NOWAIT | __GFP_NOWARN);\n    if (!buf)\n        return false;\n    p = d_path(&file->f_path, buf, 256);\n    if (!IS_ERR(p)) {\n        if (strstr(p, \"/data/adb\") || strstr(p, \"/system/addon.d\") ||\n            j2_strcasestr_has(p, strlen(p), \"romcloak\") ||\n            j2_strcasestr_has(p, strlen(p), \"zygisk\") ||\n            j2_strcasestr_has(p, strlen(p), \"lsposed\") ||\n            j2_strcasestr_has(p, strlen(p), \"org.lineageos.\"))\n            hide = true;\n    }\n    kfree(buf);\n    return hide;\n}\nEXPORT_SYMBOL(ksu_j2_should_hide_vm_file);\n\nstruct filename *ksu_j2_maybe_redirect_hosts(const char __user *filename, int flags)\n{\n    char buf[32];\n    long n;\n    struct path hp;\n    struct filename *fn;\n\n    if (!READ_ONCE(ksu_j2_hosts_redirect_enabled) || !ksu_boot_completed || !filename)\n        return NULL;\n    if ((flags & O_ACCMODE) != O_RDONLY)\n        return NULL;\n    n = strncpy_from_user(buf, filename, sizeof(buf) - 1);\n    if (n <= 0 || n >= sizeof(buf) - 1)\n        return NULL;\n    buf[n] = '\\0';\n    if (strcmp(buf, \"/system/etc/hosts\") && strcmp(buf, \"/etc/hosts\"))\n        return NULL;\n    if (kern_path(\"/data/adb/hosts\", LOOKUP_FOLLOW, &hp))\n        return NULL;\n    path_put(&hp);\n    fn = getname_kernel(\"/data/adb/hosts\");\n    return IS_ERR(fn) ? NULL : fn;\n}\nEXPORT_SYMBOL(ksu_j2_maybe_redirect_hosts);\n\nstatic bool j2_match_hidden_abs(const char *abs)\n{\n    size_t len;\n    const char *base;\n\n    if (!abs || abs[0] != '/')\n        return false;\n\n    if (!strcmp(abs, \"/data/adb\") || !strncmp(abs, \"/data/adb/\", 10))\n        return true;\n    if (!strcmp(abs, \"/system/addon.d\") || !strncmp(abs, \"/system/addon.d/\", 16))\n        return true;\n\n    len = strlen(abs);\n    base = strrchr(abs, '/');\n    base = base ? (base + 1) : abs;\n\n    if (strstr(abs, \"/etc/selinux/\") && j2_ascii_ends_with(abs, len, \".cil\"))\n        return true;\n    if ((strstr(abs, \"/etc/init/\") || !strncmp(abs, \"/init.lineage\", 13)) &&\n        j2_strcasestr_has(base, strlen(base), \"lineage\"))\n        return true;\n    if (strstr(abs, \"/etc/permissions/\") &&\n        j2_strcasestr_has(base, strlen(base), \"lineage\"))\n        return true;\n\n    return false;\n}\n\nstatic bool j2_dentry_name_candidate(const struct dentry *dentry)\n{\n    const struct dentry *d;\n    int depth = 0;\n    const char *name;\n    size_t nlen;\n    if (!dentry || !dentry->d_name.name)\n        return false;\n    name = (const char *)dentry->d_name.name;\n    nlen = dentry->d_name.len;\n    if (j2_ascii_ends_with(name, nlen, \".cil\") ||\n        j2_strcasestr_has(name, nlen, \"lineage\"))\n        return true;\n    for (d = dentry; d && depth < 5; depth++) {\n        const char *pname = (const char *)d->d_name.name;\n        size_t plen = d->d_name.len;\n        if (pname && ((plen == 3 && !memcmp(pname, \"adb\", 3)) ||\n                      (plen == 7 && !memcmp(pname, \"addon.d\", 7))))\n            return true;\n        if (!d->d_parent || d->d_parent == d)\n            break;\n        d = d->d_parent;\n    }\n    return false;\n}\n\nbool ksu_j2_should_hide_user_path(const char __user *filename)\n{\n    char buf[256];\n    long n;\n\n    if (!filename || !ksu_j2_should_hide_uid())\n        return false;\n\n    n = strncpy_from_user(buf, filename, sizeof(buf) - 1);\n    if (n <= 0)\n        return false;\n    buf[n] = '\\0';\n    if (buf[0] != '/')\n        return false;\n\n    return j2_match_hidden_abs(buf);\n}\nEXPORT_SYMBOL(ksu_j2_should_hide_user_path);\n\nbool ksu_j2_should_hide_dpath(const struct path *path)\n{\n    char *buf, *p;\n    bool ret = false;\n\n    if (!path || !path->dentry || !ksu_j2_should_hide_uid())\n        return false;\n\n    if (!j2_dentry_name_candidate(path->dentry))\n        return false;\n\n    buf = kmalloc(512, GFP_KERNEL);\n    if (!buf)\n        return false;\n    p = d_path((struct path *)path, buf, 512);\n    if (!IS_ERR(p))\n        ret = j2_match_hidden_abs(p);\n    kfree(buf);\n    return ret;\n}\nEXPORT_SYMBOL(ksu_j2_should_hide_dpath);\n\nint ksu_j2_dir_hide_flags(struct file *file)\n{\n    const char *name;\n    size_t nlen;\n    char *buf, *p;\n    size_t plen;\n    int flags = 0;\n\n    if (!file || !file->f_path.dentry || !ksu_j2_should_hide_uid())\n        return 0;\n\n    name = (const char *)file->f_path.dentry->d_name.name;\n    nlen = file->f_path.dentry->d_name.len;\n    if (!((nlen == 1 && name[0] == '/') ||\n          (nlen == 4 && !memcmp(name, \"data\", 4)) ||\n          (nlen == 6 && !memcmp(name, \"system\", 6)) ||\n          (nlen == 7 && !memcmp(name, \"selinux\", 7)) ||\n          (nlen == 4 && !memcmp(name, \"init\", 4)) ||\n          (nlen == 11 && !memcmp(name, \"permissions\", 11))))\n        return 0;\n\n    buf = kmalloc(256, GFP_KERNEL);\n    if (!buf)\n        return 0;\n    p = d_path(&file->f_path, buf, 256);\n    if (!IS_ERR(p)) {\n        plen = strlen(p);\n        if (!strcmp(p, \"/data\"))\n            flags = 1;\n        else if (!strcmp(p, \"/system\"))\n            flags = 2;\n        else if (j2_ascii_ends_with(p, plen, \"/etc/selinux\"))\n            flags = 4;\n        else if (j2_ascii_ends_with(p, plen, \"/etc/init\") || !strcmp(p, \"/\"))\n            flags = 8;\n        else if (j2_ascii_ends_with(p, plen, \"/etc/permissions\"))\n            flags = 16;\n    }\n    kfree(buf);\n    return flags;\n}\nEXPORT_SYMBOL(ksu_j2_dir_hide_flags);\n\nbool ksu_j2_hide_dirent(int flags, const char *name, int namlen)\n{\n    if (!flags || !name || namlen <= 0)\n        return false;\n    if ((flags & 1) && namlen == 3 && !memcmp(name, \"adb\", 3))\n        return true;\n    if ((flags & 2) && namlen == 7 && !memcmp(name, \"addon.d\", 7))\n        return true;\n    if ((flags & 4) && j2_ascii_ends_with(name, (size_t)namlen, \".cil\"))\n        return true;\n    if ((flags & 8) && j2_strcasestr_has(name, (size_t)namlen, \"lineage\"))\n        return true;\n    if ((flags & 16) && j2_strcasestr_has(name, (size_t)namlen, \"lineage\"))\n        return true;\n    return false;\n}\nEXPORT_SYMBOL(ksu_j2_hide_dirent);\n", 1),
               ("BakaSU/kernel/feature/kernel_umount.c",
                "void __init ksu_kernel_umount_init(void)\n{",
                "static int j2_avc_spoof_get(u64 *v) { *v = READ_ONCE(ksu_j2_avc_spoof_enabled) ? 1 : 0; return 0; }\nstatic int j2_avc_spoof_set(u64 v) { WRITE_ONCE(ksu_j2_avc_spoof_enabled, v != 0); if (v) ksu_j2_avc_init_sids(); return 0; }\nstatic const struct ksu_feature_handler j2_avc_spoof_handler = {\n    .feature_id = KSU_FEATURE_AVC_SPOOF,\n    .name = \"avc_spoof\",\n    .get_handler = j2_avc_spoof_get,\n    .set_handler = j2_avc_spoof_set,\n};\nstatic int j2_mount_hide_get(u64 *v) { *v = READ_ONCE(ksu_j2_mount_hide_enabled) ? 1 : 0; return 0; }\nstatic int j2_mount_hide_set(u64 v) { WRITE_ONCE(ksu_j2_mount_hide_enabled, v != 0); return 0; }\nstatic const struct ksu_feature_handler j2_mount_hide_handler = {\n    .feature_id = KSU_FEATURE_MOUNT_HIDE,\n    .name = \"mount_hide\",\n    .get_handler = j2_mount_hide_get,\n    .set_handler = j2_mount_hide_set,\n};\nstatic int j2_maps_hide_get(u64 *v) { *v = READ_ONCE(ksu_j2_maps_hide_enabled) ? 1 : 0; return 0; }\nstatic int j2_maps_hide_set(u64 v) { WRITE_ONCE(ksu_j2_maps_hide_enabled, v != 0); return 0; }\nstatic const struct ksu_feature_handler j2_maps_hide_handler = {\n    .feature_id = KSU_FEATURE_MAPS_HIDE,\n    .name = \"maps_hide\",\n    .get_handler = j2_maps_hide_get,\n    .set_handler = j2_maps_hide_set,\n};\nstatic int j2_hosts_redirect_get(u64 *v) { *v = READ_ONCE(ksu_j2_hosts_redirect_enabled) ? 1 : 0; return 0; }\nstatic int j2_hosts_redirect_set(u64 v) { WRITE_ONCE(ksu_j2_hosts_redirect_enabled, v != 0); return 0; }\nstatic const struct ksu_feature_handler j2_hosts_redirect_handler = {\n    .feature_id = KSU_FEATURE_HOSTS_REDIRECT,\n    .name = \"hosts_redirect\",\n    .get_handler = j2_hosts_redirect_get,\n    .set_handler = j2_hosts_redirect_set,\n};\nstatic int j2_stealth_vfs_get(u64 *v) { *v = READ_ONCE(ksu_j2_stealth_vfs_enabled) ? 1 : 0; return 0; }\nstatic int j2_stealth_vfs_set(u64 v) { WRITE_ONCE(ksu_j2_stealth_vfs_enabled, v != 0); return 0; }\nstatic const struct ksu_feature_handler j2_stealth_vfs_handler = {\n    .feature_id = KSU_FEATURE_STEALTH_VFS,\n    .name = \"stealth_vfs\",\n    .get_handler = j2_stealth_vfs_get,\n    .set_handler = j2_stealth_vfs_set,\n};\n\nvoid __init ksu_kernel_umount_init(void)\n{\n    ksu_register_feature_handler(&j2_avc_spoof_handler);\n    ksu_register_feature_handler(&j2_mount_hide_handler);\n    ksu_register_feature_handler(&j2_maps_hide_handler);\n    ksu_register_feature_handler(&j2_hosts_redirect_handler);\n    ksu_register_feature_handler(&j2_stealth_vfs_handler);", 1),
@@ -2664,7 +3506,13 @@ jobs:
                "#include <generated/autoconf.h>\n#include <linux/pm.h>\n#include <linux/mmc/sdio_func.h>\n",
                "#include <generated/autoconf.h>\n#include <linux/pm.h>\n#include <linux/semaphore.h>\n#include <linux/mmc/sdio_func.h>\n", 1),
 
-              # --- BakaSU 3.18.22 + ARM32 + GCC 4.9 compat fixes ---
+              # --- AttyaSU 3.18.22 + ARM32 + GCC 4.9 compat fixes & branding ---
+              ("BakaSU/kernel/Kbuild",
+               "REPO_NAME := BakaSU\n",
+               "REPO_NAME := AttyaSU\n", 1),
+              ("BakaSU/kernel/hook/lsm_hooks.c",
+               "**       BakaSU won't working due lost necessary hooks     **",
+               "**       AttyaSU won't working due lost necessary hooks    **", 1),
               ("BakaSU/kernel/compat/kernel_compat.h",
                "#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 18, 0) && !defined(KSU_COMPAT_HAS_AUDIT_CONTEXT)\nstatic inline struct audit_context *audit_context(void)\n{\n    return current->audit_context;\n}\n#endif\n\n#endif",
                "#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 18, 0) && !defined(KSU_COMPAT_HAS_AUDIT_CONTEXT)\nstatic inline struct audit_context *audit_context(void)\n{\n    return current->audit_context;\n}\n#endif\n\n#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 5, 0) && !defined(KSU_COMPAT_HAS_KMEMDUP_NUL)\nstatic inline char *ksu_kmemdup_nul(const void *s, size_t len, gfp_t gfp)\n{\n    char *buf;\n\n    if (!s)\n        return NULL;\n\n    buf = kmalloc(len + 1, gfp);\n    if (buf) {\n        memcpy(buf, s, len);\n        buf[len] = '\\0';\n    }\n    return buf;\n}\n#define kmemdup_nul ksu_kmemdup_nul\n#endif\n\n#endif", 1),
@@ -2759,7 +3607,7 @@ jobs:
                   continue
               assert cnt == expected, f"{path}: expected {expected} matches, got {cnt}"
               p.write_text(txt.replace(old, new), encoding="utf-8")
-          print(f"All {len(patches)} J2 Prime + BakaSU patches applied cleanly!")
+          print(f"All {len(patches)} J2 Prime + AttyaSU patches applied cleanly!")
           PY
           if grep -q '^EXPORT_SYMBOL_GPL(page_mapping);' mm/util.c; then
             sed -i '/^EXPORT_SYMBOL_GPL(page_mapping);$/d' mm/util.c
@@ -2828,7 +3676,7 @@ jobs:
             --disable USB_ANDROID_SAMSUNG_SIDESYNC \
             --disable SDFAT_DEBUG
 
-      - name: Configure and compile zImage + BakaSU
+      - name: Configure and compile zImage + AttyaSU
         working-directory: kernel-src
         env:
           JOB_SIZE: ${{ needs.build-manager.outputs.expected_size }}
@@ -2863,7 +3711,7 @@ jobs:
           grep -q "^CONFIG_KSU_MULTI_MANAGER_SUPPORT=y" out/.config
           grep -q "^CONFIG_KSU_TOOLKIT_SUPPORT=y" out/.config
 
-          # Pre-install sanitised UAPI headers into out/usr for BakaSU preinit runner
+          # Pre-install sanitised UAPI headers into out/usr for AttyaSU preinit runner
           make O=out ARCH=arm SUBARCH=arm CROSS_COMPILE="${CROSS_COMPILE}" headers_install INSTALL_HDR_PATH="$(pwd)/out/usr"
           test -f out/usr/include/linux/unistd.h
 
@@ -2874,13 +3722,14 @@ jobs:
             echo "Baking custom Manager signature into kernel: size=$SIG_SIZE hash=$SIG_HASH"
             KSU_MAKE_ARGS+=("KSU_EXPECTED_SIZE=${SIG_SIZE}" "KSU_EXPECTED_HASH=${SIG_HASH}")
           else
-            echo "No custom signature provided; relying on CONFIG_KSU_MULTI_MANAGER_SUPPORT (BakaSU/KernelSU official APKs)"
+            echo "No custom signature provided; relying on CONFIG_KSU_MULTI_MANAGER_SUPPORT (AttyaSU/KernelSU official APKs)"
           fi
 
           set -o pipefail
           make O=out ARCH=arm SUBARCH=arm CROSS_COMPILE="${CROSS_COMPILE}" \
             KBUILD_BUILD_TIMESTAMP="Mon Feb  5 12:00:00 UTC 2024" \
-            LOCALVERSION="-j2p-v2-bakasu" HOSTCC="gcc -fcommon" \
+            KBUILD_BUILD_USER="dpi" KBUILD_BUILD_HOST="SWDD6008" \
+            LOCALVERSION="-14318701" HOSTCC="gcc -fcommon" \
             "${KSU_MAKE_ARGS[@]}" \
             -j"$(nproc)" zImage 2>&1 | tee build.log || {
             echo "=== LAST ERRORS IN build.log ==="
@@ -2893,7 +3742,7 @@ jobs:
       - name: Upload zImage and .config artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: grandppltedx-enhanced-bakasu-zImage
+          name: grandppltedx-enhanced-attyasu-zImage
           path: |
             kernel-src/out/arch/arm/boot/zImage
             kernel-src/out/.config
