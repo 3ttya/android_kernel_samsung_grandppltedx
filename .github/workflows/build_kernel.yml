@@ -436,7 +436,7 @@ jobs:
           )
           patch_once(
               "manager/app/src/main/java/org/bakasu/bakasu/ui/screen/main/SettingsPage.kt",
-              "fun SettingsPage(",
+              "@OptIn(ExperimentalMaterial3Api::class)\n@Composable\nfun SettingsPage(",
               "internal fun runRootCapture(cli: KsuCliRepository, cmd: String): Pair<Boolean, String> {\n"
               "    val res = cli.getRootShell(true).newJob().add(cmd).exec()\n"
               "    val text = (res.out + res.err).joinToString(\"\\n\").trim()\n"
@@ -451,6 +451,8 @@ jobs:
               "        else -> defaultVal\n"
               "    }\n"
               "}\n\n"
+              "@OptIn(ExperimentalMaterial3Api::class)\n"
+              "@Composable\n"
               "fun SettingsPage(",
           )
           patch_once(
@@ -927,7 +929,7 @@ jobs:
           )
           patch_once(
               "manager/app/src/main/java/org/bakasu/bakasu/ui/screen/main/HomePage.kt",
-              "fun HomePage(\n    bottomPadding: Dp,\n) {\n",
+              "@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)\n@Composable\nfun HomePage(\n    bottomPadding: Dp,\n) {\n",
               "private data class J2ThemePreset(\n"
               "    val label: String,\n"
               "    val seedColor: Int,\n"
@@ -1069,6 +1071,8 @@ jobs:
               "        }\n"
               "    }\n"
               "}\n\n"
+              "@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)\n"
+              "@Composable\n"
               "fun HomePage(\n    bottomPadding: Dp,\n) {\n",
           )
           patch_once(
