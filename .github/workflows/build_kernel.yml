@@ -1,20 +1,202 @@
-name: Build J2 Prime (SM-G532G) Enhanced 3.18.22 Kernel
+name: Build J2 Prime (SM-G532G) Enhanced 3.18.22 Kernel + BakaSU
 
 on:
   workflow_dispatch:
+    inputs:
+      build_manager:
+        description: "Build matching armeabi-v7a BakaSU Manager APK and bake its signature into zImage"
+        required: false
+        default: true
+        type: boolean
+      ksu_expected_size:
+        description: "Optional custom Manager cert size hex (only if build_manager is false)"
+        required: false
+        default: ""
+        type: string
+      ksu_expected_hash:
+        description: "Optional custom Manager cert SHA-256 hex (only if build_manager is false)"
+        required: false
+        default: ""
+        type: string
   push:
     paths:
       - ".github/workflows/**"
       - "arch/arm/configs/mt6737t-grandpplte_defconfig"
 
 jobs:
-  build:
+  build-manager:
+    name: Build BakaSU Manager (armeabi-v7a)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_manager }}
+    runs-on: ubuntu-latest
+    outputs:
+      expected_size: ${{ steps.sign-prep.outputs.expected_size }}
+      expected_hash: ${{ steps.sign-prep.outputs.expected_hash }}
+    steps:
+      - name: Clone BakaSU repository
+        run: |
+          rm -rf bakasu
+          git clone https://github.com/Baka-SU/BakaSU.git bakasu
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Setup Rust nightly + armv7 target
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly
+          targets: armv7-linux-androideabi
+          components: rust-src
+
+      - name: Setup Android NDK r29
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r29
+
+      - name: Cache Rust + cargo-ndk for armv7
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-ndk
+            bakasu/userspace/ksuinit/target
+            bakasu/userspace/ksud/target
+          key: bakasu-armv7-${{ hashFiles('bakasu/userspace/ksuinit/Cargo.lock', 'bakasu/userspace/ksud/Cargo.lock') }}
+          restore-keys: |
+            bakasu-armv7-
+
+      - name: Build ksuinit + ksud (armv7)
+        working-directory: bakasu
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          CARGO_TERM_COLOR: always
+        run: |
+          source .github/scripts/setup-rust-build.sh armv7a-linux-androideabi 26 armv7-linux-androideabi
+          BUILTINS="$($CLANG_PATH --print-resource-dir)/lib/linux/libclang_rt.builtins-arm-android.a"
+          test -f "$BUILTINS"
+          RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wno-unused-command-line-argument -C link-arg=$BUILTINS" \
+            cargo build --manifest-path userspace/ksuinit/Cargo.toml --package ksuinit --target=armv7-linux-androideabi --release
+          install -Dm755 userspace/ksuinit/target/armv7-linux-androideabi/release/ksuinit userspace/ksud/bin/arm/ksuinit
+
+          command -v cargo-ndk >/dev/null 2>&1 || cargo install cargo-ndk --locked
+          NDK_CLANG="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          "$NDK_CLANG" --target=aarch64-linux-gnu -c -nostdlib \
+            -o userspace/ksud/.lkm_image_bootstrap.o \
+            userspace/ksud/src/lkm_image_bootstrap.S
+          (
+            cd userspace/ksud
+            cargo ndk b -P 26 -t armv7-linux-androideabi -r -Z build-std-features="optimize_for_size" -Z trim-paths
+          )
+          mkdir -p target/armv7-linux-androideabi/release
+          cp -f userspace/ksud/target/armv7-linux-androideabi/release/ksud target/armv7-linux-androideabi/release/ksud
+
+      - name: Build Manager APK (release)
+        working-directory: bakasu/manager
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease -Pcommit="$(git rev-parse HEAD)"
+          APK_DIR="app/build/outputs/apk/release"
+          ls -la "$APK_DIR"
+          if ls "$APK_DIR"/*armeabi-v7a*.apk >/dev/null 2>&1; then
+            find "$APK_DIR" -maxdepth 1 -type f -name "*.apk" ! -name "*armeabi-v7a*" -delete
+          fi
+          ls -la "$APK_DIR"
+
+      - name: Prepare signing keystore & extract signature
+        id: sign-prep
+        working-directory: bakasu
+        env:
+          PROD_KEYSTORE: ${{ secrets.KEYSTORE }}
+          PROD_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          PROD_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          PROD_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$PROD_KEYSTORE" ]; then
+            echo "$PROD_KEYSTORE" | base64 -d > sign-key.jks
+            SIGN_KEYSTORE_FILE="sign-key.jks"
+            SIGN_KEY_ALIAS="$PROD_KEY_ALIAS"
+            SIGN_KEYSTORE_PASSWORD="$PROD_KEYSTORE_PASSWORD"
+            SIGN_KEY_PASSWORD="$PROD_KEY_PASSWORD"
+          else
+            KS_PASS=$(openssl rand -hex 24)
+            keytool -genkeypair \
+              -alias j2p-ksu \
+              -keyalg RSA -keysize 2048 \
+              -validity 10000 \
+              -storepass "$KS_PASS" \
+              -keypass "$KS_PASS" \
+              -dname "CN=BakaSU-J2Prime" \
+              -storetype JKS \
+              -keystore sign-key.jks
+            SIGN_KEYSTORE_FILE="sign-key.jks"
+            SIGN_KEY_ALIAS="j2p-ksu"
+            SIGN_KEYSTORE_PASSWORD="$KS_PASS"
+            SIGN_KEY_PASSWORD="$KS_PASS"
+          fi
+
+          keytool -exportcert \
+            -alias "$SIGN_KEY_ALIAS" \
+            -keystore "$SIGN_KEYSTORE_FILE" \
+            -storepass "$SIGN_KEYSTORE_PASSWORD" \
+            -file manager-cert.der
+
+          SIZE_DEC=$(stat -c%s manager-cert.der)
+          SIZE_HEX=$(printf '0x%04x' "$SIZE_DEC")
+          HASH=$(sha256sum manager-cert.der | awk '{print $1}')
+
+          echo "expected_size=$SIZE_HEX" >> "$GITHUB_OUTPUT"
+          echo "expected_hash=$HASH" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "SIGN_KEYSTORE_FILE=$SIGN_KEYSTORE_FILE"
+            echo "SIGN_KEY_ALIAS=$SIGN_KEY_ALIAS"
+            echo "SIGN_KEYSTORE_PASSWORD=$SIGN_KEYSTORE_PASSWORD"
+            echo "SIGN_KEY_PASSWORD=$SIGN_KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "### BakaSU Manager (armeabi-v7a) Signature"
+            echo "- \`KSU_EXPECTED_SIZE\`: \`$SIZE_HEX\` ($SIZE_DEC bytes)"
+            echo "- \`KSU_EXPECTED_HASH\`: \`$HASH\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Repack and resign armeabi-v7a Manager APK
+        working-directory: bakasu
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          python3 repack_apk_multi.py repack \
+            -b release \
+            -t release \
+            -a armeabi-v7a \
+            -K "$SIGN_KEYSTORE_FILE" \
+            -A "$SIGN_KEY_ALIAS" \
+            -P "$SIGN_KEYSTORE_PASSWORD" \
+            -S "$SIGN_KEY_PASSWORD" \
+            --strip
+          ls -lh dist/*.apk
+
+      - name: Upload BakaSU Manager APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: BakaSU-Manager-armeabi-v7a
+          path: bakasu/dist/*.apk
+
+  build-kernel:
+    name: Build 3.18.22 Kernel + BakaSU Manual Hooks
+    needs: build-manager
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-22.04
     steps:
       - name: Install host build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison flex libssl-dev libelf-dev xz-utils make gcc cpio zlib1g git
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev xz-utils make gcc cpio zlib1g git python3
 
       - name: Cache AOSP arm-linux-androidkernel-4.9 toolchain
         uses: actions/cache@v4
@@ -32,16 +214,219 @@ jobs:
             "${{ runner.temp }}/tc"
           ln -sf real-arm-linux-androideabi-gcc "${{ runner.temp }}/tc/bin/arm-linux-androideabi-gcc"
 
-      - name: Clone exact LOS 18.1 kernel source (3.18.22 / mali-r7p0)
+      - name: Clone exact LOS 18.1 kernel source & BakaSU
         run: |
           rm -rf kernel-src
           git clone --depth=1 -b lineage-18.1 \
             https://github.com/RodrigoAyuso/android_kernel_samsung_grandppltedx.git \
             kernel-src
+          git clone https://github.com/Baka-SU/BakaSU.git kernel-src/BakaSU
+          ln -sfn ../BakaSU/kernel kernel-src/drivers/kernelsu
 
-      - name: Patch defconfig and MediaTek export typos
+      - name: Patch J2 Prime fixes, BakaSU 3.18.22 ARM32 backports, and Manual Hooks
         working-directory: kernel-src
         run: |
+          python3 - <<'PY'
+          import pathlib
+
+          patches = [
+              # --- J2 Prime v2 USB MTP/ADB, CPU 1.44GHz lock & battery/thermal fixes ---
+              ("include/uapi/linux/usb/functionfs.h",
+               "#define\tFUNCTIONFS_ENDPOINT_REVMAP\t_IO('g', 129)\n",
+               "#define\tFUNCTIONFS_ENDPOINT_REVMAP\t_IO('g', 129)\n#define\tFUNCTIONFS_ENDPOINT_DESC\t_IOR('g', 130, struct usb_endpoint_descriptor)\n", 1),
+              ("drivers/usb/gadget/f_fs.c",
+               "\t\tcase FUNCTIONFS_ENDPOINT_REVMAP:\n\t\t\tret = epfile->ep->num;\n\t\t\tbreak;\n",
+               "\t\tcase FUNCTIONFS_ENDPOINT_REVMAP:\n\t\t\tret = epfile->ep->num;\n\t\t\tbreak;\n\t\tcase FUNCTIONFS_ENDPOINT_DESC:\n\t\t{\n\t\t\tint desc_idx;\n\t\t\tstruct usb_endpoint_descriptor *desc;\n\n\t\t\tif (!epfile->ffs->gadget) {\n\t\t\t\tret = -ENODEV;\n\t\t\t\tbreak;\n\t\t\t}\n\t\t\tswitch (epfile->ffs->gadget->speed) {\n\t\t\tcase USB_SPEED_SUPER:\n\t\t\t\tdesc_idx = 2;\n\t\t\t\tbreak;\n\t\t\tcase USB_SPEED_HIGH:\n\t\t\t\tdesc_idx = 1;\n\t\t\t\tbreak;\n\t\t\tdefault:\n\t\t\t\tdesc_idx = 0;\n\t\t\t}\n\t\t\tdesc = epfile->ep->descs[desc_idx];\n\t\t\tspin_unlock_irq(&epfile->ffs->eps_lock);\n\t\t\tif (!desc)\n\t\t\t\treturn -ESHUTDOWN;\n\t\t\tret = copy_to_user((void __user *)value, desc, sizeof(*desc));\n\t\t\tif (ret)\n\t\t\t\tret = -EFAULT;\n\t\t\treturn ret;\n\t\t}\n", 1),
+              ("drivers/usb/gadget/f_mtp.c",
+               "\tmtp_interface_desc.bInterfaceNumber = id;\n",
+               "\tmtp_interface_desc.bInterfaceNumber = id;\n\tmtp_ext_config_desc.function.bFirstInterfaceNumber = id;\n\tmtp_ext_config_desc_2.function1.bFirstInterfaceNumber = id;\n\tmtp_ext_config_desc_2.function2.bFirstInterfaceNumber = id + 1;\n", 1),
+              ("drivers/usb/gadget/android.c",
+               '\t\t\t/* Enable ACM function, if MTP is enabled. */\n\t\t\tif (!strcmp(name, "mtp")) {\n\t\t\t\terr = android_enable_function(dev, "acm");\n\t\t\t\tif (err)\n\t\t\t\t\tpr_err(\n\t\t\t\t\t"android_usb: Cannot enable \'%s\'",\n\t\t\t\t\tname);\n\t\t\t}\n',
+               "\t\t\t/* Do not force Samsung Kies ACM alongside MTP */\n", 1),
+              ("drivers/usb/gadget/android.c",
+               '\t\tbuff += sprintf(buff, "%s,", f_count->name);\n',
+               '\t\tbuff += sprintf(buff, "%s,", !strcmp(f_count->name, "ffs") ? "adb" : f_count->name);\n', 1),
+              ("drivers/usb/notify/usb_notifier.c",
+               "\t.booting_delay_sec = 15,\n",
+               "\t.booting_delay_sec = 2,\n", 1),
+              ("drivers/misc/mediatek/usb20/mt6735/usb20.c",
+               "\tif (usb_phy_check_in_uart_mode()) {\n\t\tDBG(0, \"CHECK In UART Mode, not enable USB.\\n\");\n\t\tDBG(0, \"first_connect to 1\\n\");\n\t\tfirst_connect = 1;\n\t\treturn;\n\t}\n#endif\n\n\tDBG(0, \"cable_mode=%d\\n\", cable_mode);\n#endif\n",
+               "\tif (usb_phy_check_in_uart_mode()) {\n\t\tDBG(0, \"CHECK In UART Mode, not enable USB.\\n\");\n\t\tDBG(0, \"first_connect to 1\\n\");\n\t\tfirst_connect = 1;\n\t\treturn;\n\t}\n#endif\n\n\tDBG(0, \"cable_mode=%d\\n\", cable_mode);\n#else\n\tif (!mtk_musb)\n\t\treturn;\n#endif\n", 1),
+              ("drivers/misc/mediatek/usb20/mt6735/usb20.c",
+               "\t\tif (polling_vbus)\n\t\t\tDBG(0, \"[MUSB] polling_vbus!! return\\n\");\n\n\t\treturn;\n\t}\n#endif\n#endif\n\tmusb_stop(mtk_musb);\n",
+               "\t\tif (polling_vbus)\n\t\t\tDBG(0, \"[MUSB] polling_vbus!! return\\n\");\n\n\t\treturn;\n\t}\n#endif\n#else\n\tif (!mtk_musb)\n\t\treturn;\n#endif\n\tmusb_stop(mtk_musb);\n", 1),
+              ("drivers/input/input.c",
+               '\t\t\t\tDTSI_TO;\n\t\t\t\tif (err) {\n\t\t\t\t\tpr_debug("Failed to get [%d] param table property\\n", i);\n\t\t\t\t}\n',
+               '\t\t\t\tDTSI_TO;\n\t\t\t\tif (err) {\n\t\t\t\t\tpr_debug("Failed to get [%d] param table property\\n", i);\n\t\t\t\t}\n#ifdef CONFIG_ARCH_MTK_PROJECT\n\t\t\t\tif (dt_infor->param_tables[i].cpu_freq > 819000)\n\t\t\t\t\tdt_infor->param_tables[i].cpu_freq = 819000;\n\t\t\t\tif (dt_infor->param_tables[i].core_num_lock > 2)\n\t\t\t\t\tdt_infor->param_tables[i].core_num_lock = 2;\n\t\t\t\tif (dt_infor->param_tables[i].head_time > 120)\n\t\t\t\t\tdt_infor->param_tables[i].head_time = 120;\n\t\t\t\tif (dt_infor->param_tables[i].tail_time > 100)\n\t\t\t\t\tdt_infor->param_tables[i].tail_time = 100;\n#endif\n', 1),
+              ("drivers/misc/mediatek/base/power/mt6735/mt_hotplug_strategy_algo.c",
+               "/*\n * hps algo - smp\n */\n#if 0\nstatic void algo_smp_limit(",
+               "/*\n * hps algo - smp\n */\n#if 1\nstatic void algo_smp_limit(", 1),
+              ("drivers/misc/mediatek/base/power/mt6735/mt_hotplug_strategy_algo.c",
+               "\t/*\n\t * algo - get boundary\n\t */\n#if 0\n\tlittle_num_limit = min(hps_ctxt.little_num_limit_thermal,",
+               "\t/*\n\t * algo - get boundary\n\t */\n#if 1\n\tlittle_num_limit = min(hps_ctxt.little_num_limit_thermal,", 1),
+              ("drivers/misc/mediatek/base/power/mt6735/mt_hotplug_strategy_algo.c",
+               "\t/*\n\t * algo - thermal, low battery\n\t */\n#if 0\n\talgo_smp_limit(&little_online_cpumask,",
+               "\t/*\n\t * algo - thermal, low battery\n\t */\n#if 1\n\talgo_smp_limit(&little_online_cpumask,", 1),
+              ("drivers/misc/mediatek/thermal/common/thermal_zones/mtk_ts_cpu.c",
+               "static int trip_temp[10] = { 117000, 100000, 85000, 75000, 65000, 55000, 45000, 35000, 25000, 15000 };\n",
+               "static int trip_temp[10] = { 117000,  90000, 80000, 70000, 60000, 50000, 42000, 35000, 25000, 15000 };\n", 1),
+              ("drivers/misc/mediatek/base/power/mt6735/mt_cpufreq.c",
+               '\t/* HEVC */\n\tif (p->limited_freq_by_hevc) {\n\t\tidx = _mt_cpufreq_get_idx_by_freq(p, p->limited_freq_by_hevc, CPUFREQ_RELATION_L);\n\n\t\tif (idx != -1 && new_opp_idx > idx) {\n\t\t\tnew_opp_idx = idx;\n\t\t\tcpufreq_ver("%s(): hevc limited freq, idx = %d\\n", __func__, new_opp_idx);\n\t\t}\n\t}\n',
+               "\t/* HEVC freq floor disabled to prevent CPU stuck at max freq */\n", 1),
+              ("drivers/misc/mediatek/base/power/mt6735/mt_cpufreq.c",
+               "\tOP(CPU_DVFS_FREQ0,  114000),\n",
+               "\tOP(CPU_DVFS_FREQ0_1, 114000),\n", 2),
+              ("drivers/usb/phy/otg-wakelock.c",
+               "#define TEMPORARY_HOLD_TIME\t2000\n",
+               "#define TEMPORARY_HOLD_TIME\t1000\n", 1),
+              ("kernel/power/wakelock.c",
+               "#define WL_GC_TIME_SEC\t300\n",
+               "#define WL_GC_TIME_SEC\t60\n", 1),
+              ("drivers/base/power/main.c", "\tcpuidle_resume();\n", "", 1),
+              ("drivers/base/power/main.c", "\tcpuidle_pause();\n", "", 1),
+              ("drivers/misc/mediatek/thermal/mtk_thermal_monitor.c",
+               "\t\t\t\tschedule_delayed_work(&\n\t\t\t\t\t\t      (mtk_thermal_ext_tz_values[i].tz->poll_queue),\n\t\t\t\t\t\t      0);\n",
+               "\t\t\t\tqueue_delayed_work(system_power_efficient_wq,\n\t\t\t\t\t&(mtk_thermal_ext_tz_values[i].tz->poll_queue), 0);\n", 1),
+              ("drivers/misc/mediatek/thermal/mtk_thermal_monitor.c",
+               "\tschedule_delayed_work(&(tz->poll_queue), 0);\n",
+               "\tqueue_delayed_work(system_power_efficient_wq, &(tz->poll_queue), 0);\n", 1),
+              ("drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_cfg80211.c",
+               "\tschedule_delayed_work(&sched_workq, 0);\n",
+               "\tqueue_delayed_work(system_power_efficient_wq, &sched_workq, 0);\n", 1),
+              ("drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c",
+               "\tschedule_delayed_work(&workq, 0);\n",
+               "\tqueue_delayed_work(system_power_efficient_wq, &workq, 0);\n", 1),
+              ("drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c",
+               "\tschedule_delayed_work(&sched_workq, 0);\n",
+               "\tqueue_delayed_work(system_power_efficient_wq, &sched_workq, 0);\n", 1),
+              ("drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext_priv.c",
+               '#include "gl_os.h"\n#include "gl_wext_priv.h"\n',
+               '#include "gl_os.h"\n#include "gl_wext_priv.h"\nextern BOOLEAN fgIsUnderSuspend;\nextern void wlanHandleSystemSuspend(void);\nextern void wlanHandleSystemResume(void);\n#if CFG_ENABLE_WIFI_DIRECT\nextern void p2pHandleSystemSuspend(void);\nextern void p2pHandleSystemResume(void);\n#endif\n', 1),
+              ("drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext_priv.c",
+               "\tpriv_driver_set_cs_config(prNetDev, 0, channel, op_class, 50, eSco);\n\treturn 0;\n}\n\nint priv_support_driver_cmd(",
+               '\tpriv_driver_set_cs_config(prNetDev, 0, channel, op_class, 50, eSco);\n\treturn 0;\n}\n\nstatic INT_32\npriv_driver_set_suspend_mode_android8(IN struct net_device *prNetDev,\n\t\t\t\t      IN PCHAR pcCommand,\n\t\t\t\t      IN INT_32 i4TotalLen)\n{\n\tP_GLUE_INFO_T prGlueInfo = NULL;\n\tINT_32 i4Argc = 0;\n\tPCHAR apcArgv[WLAN_CFG_ARGV_MAX] = { 0 };\n\tUINT_32 u4Suspend = 0;\n\tWLAN_STATUS rStatus;\n\n\tif (FALSE == GLUE_CHK_PR2(prNetDev, pcCommand))\n\t\treturn -EINVAL;\n\n\tprGlueInfo = *((P_GLUE_INFO_T *) netdev_priv(prNetDev));\n\tif (!prGlueInfo || !prGlueInfo->prAdapter)\n\t\treturn -EFAULT;\n\n\trStatus = wlanCfgParseArgument(pcCommand, &i4Argc, apcArgv);\n\tif (rStatus != WLAN_STATUS_SUCCESS || i4Argc != 2)\n\t\treturn -EINVAL;\n\n\tif (kalkStrtou32(apcArgv[1], 0, &u4Suspend) || u4Suspend > 1)\n\t\treturn -EINVAL;\n\n\tif ((u4Suspend ? TRUE : FALSE) == fgIsUnderSuspend)\n\t\treturn i4TotalLen;\n\n\tif (u4Suspend) {\n\t\twlanHandleSystemSuspend();\n#if CFG_ENABLE_WIFI_DIRECT\n\t\tif (prGlueInfo->prAdapter->fgIsP2PRegistered)\n\t\t\tp2pHandleSystemSuspend();\n#endif\n\t} else {\n\t\twlanHandleSystemResume();\n#if CFG_ENABLE_WIFI_DIRECT\n\t\tif (prGlueInfo->prAdapter->fgIsP2PRegistered)\n\t\t\tp2pHandleSystemResume();\n#endif\n\t}\n\n\treturn i4TotalLen;\n}\n\nint priv_support_driver_cmd(', 1),
+              ("drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext_priv.c",
+               "\n\n\n#if 0\n\n\t\telse if (strnicmp(pcCommand, CMD_RSSI,",
+               "\n\t\telse if (strnicmp(pcCommand, CMD_SETSUSPENDMODE,\n\t\t\t\t    strlen(CMD_SETSUSPENDMODE)) == 0)\n\t\t\ti4BytesWritten =\n\t\t\t\tpriv_driver_set_suspend_mode_android8(prNetDev,\n\t\t\t\t\t\t\t\t     pcCommand,\n\t\t\t\t\t\t\t\t     i4TotalLen);\n#if 0\n\n\t\telse if (strnicmp(pcCommand, CMD_RSSI,", 1),
+              ("drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h",
+               "\tBOOLEAN fgIsRegistered;\n\n\t/* for cfg80211 connected indication */\n",
+               "\tBOOLEAN fgIsRegistered;\n\tBOOLEAN fgIsInSuspendMode;\n\n\t/* for cfg80211 connected indication */\n", 1),
+              ("drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_oid.h",
+               "wlanoidSetCurrentPacketFilter(IN P_ADAPTER_T prAdapter,\n\t\t\t      IN PVOID pvSetBuffer, IN UINT_32 u4SetBufferLen, OUT PUINT_32 pu4SetInfoLen);\n",
+               "wlanoidSetCurrentPacketFilter(IN P_ADAPTER_T prAdapter,\n\t\t\t      IN PVOID pvSetBuffer, IN UINT_32 u4SetBufferLen, OUT PUINT_32 pu4SetInfoLen);\n\nWLAN_STATUS\nwlanoidSetPacketFilter(IN P_ADAPTER_T prAdapter,\n\t\t       IN UINT_32 u4PacketFilter,\n\t\t       IN BOOLEAN fgIsOid,\n\t\t       IN PVOID pvSetBuffer,\n\t\t       IN UINT_32 u4SetBufferLen);\n", 1),
+              ("drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c",
+               "\t\tprAdapter->u4OsPacketFilter |= u4NewPacketFilter;\n\n\t\treturn wlanSendSetQueryCmd(prAdapter,\n\t\t\t\t\t   CMD_ID_SET_RX_FILTER,\n\t\t\t\t\t   TRUE,\n\t\t\t\t\t   FALSE,\n\t\t\t\t\t   TRUE,\n\t\t\t\t\t   nicCmdEventSetCommon,\n\t\t\t\t\t   nicOidCmdTimeoutCommon,\n\t\t\t\t\t   sizeof(UINT_32),\n\t\t\t\t\t   (PUINT_8) &prAdapter->u4OsPacketFilter, pvSetBuffer, u4SetBufferLen);\n\t} else {\n\t\treturn rStatus;\n\t}\n}\t\t\t\t/* wlanoidSetCurrentPacketFilter */\n",
+               '\t\tprAdapter->u4OsPacketFilter |= u4NewPacketFilter;\n\n\t\trStatus = wlanoidSetPacketFilter(prAdapter,\n\t\t\t\t\t       prAdapter->u4OsPacketFilter,\n\t\t\t\t\t       TRUE,\n\t\t\t\t\t       pvSetBuffer,\n\t\t\t\t\t       u4SetBufferLen);\n\t\treturn rStatus;\n\t} else {\n\t\treturn rStatus;\n\t}\n}\t\t\t\t/* wlanoidSetCurrentPacketFilter */\n\nWLAN_STATUS\nwlanoidSetPacketFilter(IN P_ADAPTER_T prAdapter,\n\t\t       IN UINT_32 u4PacketFilter,\n\t\t       IN BOOLEAN fgIsOid,\n\t\t       IN PVOID pvSetBuffer,\n\t\t       IN UINT_32 u4SetBufferLen)\n{\n\tASSERT(prAdapter);\n\n\tif (prAdapter->prGlueInfo &&\n\t    prAdapter->prGlueInfo->fgIsInSuspendMode)\n\t\tu4PacketFilter &=\n\t\t\t~(PARAM_PACKET_FILTER_MULTICAST |\n\t\t\t  PARAM_PACKET_FILTER_ALL_MULTICAST);\n\n\treturn wlanSendSetQueryCmd(prAdapter,\n\t\t\t\t   CMD_ID_SET_RX_FILTER,\n\t\t\t\t   TRUE,\n\t\t\t\t   FALSE,\n\t\t\t\t   fgIsOid,\n\t\t\t\t   nicCmdEventSetCommon,\n\t\t\t\t   nicOidCmdTimeoutCommon,\n\t\t\t\t   sizeof(UINT_32),\n\t\t\t\t   (PUINT_8) &u4PacketFilter,\n\t\t\t\t   pvSetBuffer,\n\t\t\t\t   u4SetBufferLen);\n}\n', 1),
+              ("drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c",
+               "\tprGlueInfo->fgIsRegistered = FALSE;\n\tprGlueInfo->prScanRequest = NULL;\n",
+               "\tprGlueInfo->fgIsRegistered = FALSE;\n\tprGlueInfo->fgIsInSuspendMode = FALSE;\n\tprGlueInfo->prScanRequest = NULL;\n", 1),
+              ("drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c",
+               "\tif (rStatus != WLAN_STATUS_SUCCESS)\n\t\tDBGLOG(INIT, INFO, \"wlanNotifyFwSuspend fail\\n\");\n}\n\nvoid wlanHandleSystemSuspend(void)\n",
+               "\tif (rStatus != WLAN_STATUS_SUCCESS)\n\t\tDBGLOG(INIT, INFO, \"wlanNotifyFwSuspend fail\\n\");\n}\n\nstatic void wlanApplySuspendPacketFilter(P_GLUE_INFO_T prGlueInfo)\n{\n\tif (!prGlueInfo || !prGlueInfo->prAdapter)\n\t\treturn;\n\n\twlanoidSetPacketFilter(prGlueInfo->prAdapter,\n\t\t\t       prGlueInfo->prAdapter->u4OsPacketFilter,\n\t\t\t       FALSE,\n\t\t\t       NULL,\n\t\t\t       0);\n}\n\nvoid wlanHandleSystemSuspend(void)\n", 1),
+              ("drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c",
+               "\tprGlueInfo = *((P_GLUE_INFO_T *) netdev_priv(prDev));\n\tASSERT(prGlueInfo);\n\n\tif (!prDev || !(prDev->ip_ptr) ||\n",
+               "\tprGlueInfo = *((P_GLUE_INFO_T *) netdev_priv(prDev));\n\tASSERT(prGlueInfo);\n\tif (prGlueInfo) {\n\t\tprGlueInfo->fgIsInSuspendMode = TRUE;\n\t\twlanApplySuspendPacketFilter(prGlueInfo);\n\t}\n\n\tif (!prDev || !(prDev->ip_ptr) ||\n", 1),
+              ("drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c",
+               "\tif (rStatus != WLAN_STATUS_SUCCESS) {\n\t\twlanNotifyFwSuspend(prGlueInfo, FALSE);\n\t}\n}\n#endif /* ! CONFIG_X86 */\n",
+               "\tif (rStatus != WLAN_STATUS_SUCCESS) {\n\t\twlanNotifyFwSuspend(prGlueInfo, FALSE);\n\t}\n\tif (prGlueInfo) {\n\t\tprGlueInfo->fgIsInSuspendMode = FALSE;\n\t\twlanApplySuspendPacketFilter(prGlueInfo);\n\t}\n}\n#endif /* ! CONFIG_X86 */\n", 1),
+              ("drivers/input/touchscreen/bt541/bt541_ts.c",
+               '\tif (info->work_state != NOTHING) {\n\t\tinput_info(true, &client->dev, "%s: Other process occupied (%d)\\n",\n\t\t\t\t__func__, info->work_state);\n\t\tup(&info->work_lock);\n\n\t\treturn;\n\t}\n',
+               '\tif (info->work_state != NOTHING) {\n\t\tbool rearm_esd = info->enabled &&\n\t\t\tinfo->work_state != EALRY_SUSPEND &&\n\t\t\tinfo->work_state != SUSPEND &&\n\t\t\tinfo->work_state != REMOVE;\n\n\t\tinput_info(true, &client->dev, "%s: Other process occupied (%d)\\n",\n\t\t\t\t__func__, info->work_state);\n\t\tup(&info->work_lock);\n\t\tif (rearm_esd)\n\t\t\tesd_timer_start(CHECK_ESD_TIMER, info);\n\n\t\treturn;\n\t}\n', 1),
+              ("drivers/input/touchscreen/bt541/bt541_ts.c",
+               '\tinfo->work_state = NOTHING;\n\tif (mini_init_touch(info) == false)\n\t\tinput_err(true, &client->dev, "Failed to resume\\n");\n',
+               '\tinfo->work_state = NOTHING;\n\tif (mini_init_touch(info) == false) {\n\t\tinput_err(true, &client->dev, "Failed to resume, trying hard recovery\\n");\n\t\tbt541_power_control(info, POWER_OFF);\n\t\tif (bt541_power_control(info, POWER_ON_SEQUENCE) == false ||\n\t\t\t\tmini_init_touch(info) == false) {\n\t\t\tinput_err(true, &client->dev, "Failed to recover touchscreen after resume\\n");\n#if ESD_TIMER_INTERVAL\n\t\t\tesd_timer_start(CHECK_ESD_TIMER, info);\n#endif\n\t\t}\n\t}\n', 1),
+              ("drivers/input/touchscreen/bt541/bt541_ts.c",
+               "#if 0 /* do not pm */\n#if defined(CONFIG_PM) && !defined(CONFIG_HAS_EARLYSUSPEND)\n\t\t.pm\t\t= &bt541_ts_pm_ops,\n#endif\n#endif\n",
+               "/* Allow BT541 touchscreen PM suspend/resume */\n#if defined(CONFIG_PM) && !defined(CONFIG_HAS_EARLYSUSPEND)\n\t\t.pm\t\t= &bt541_ts_pm_ops,\n#endif\n", 1),
+
+              # --- BakaSU 3.18.22 + ARM32 + GCC 4.9 compat fixes ---
+              ("BakaSU/kernel/compat/kernel_compat.h",
+               "#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 18, 0) && !defined(KSU_COMPAT_HAS_AUDIT_CONTEXT)\nstatic inline struct audit_context *audit_context(void)\n{\n    return current->audit_context;\n}\n#endif\n\n#endif",
+               "#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 18, 0) && !defined(KSU_COMPAT_HAS_AUDIT_CONTEXT)\nstatic inline struct audit_context *audit_context(void)\n{\n    return current->audit_context;\n}\n#endif\n\n#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 5, 0) && !defined(KSU_COMPAT_HAS_KMEMDUP_NUL)\nstatic inline char *ksu_kmemdup_nul(const void *s, size_t len, gfp_t gfp)\n{\n    char *buf;\n\n    if (!s)\n        return NULL;\n\n    buf = kmalloc(len + 1, gfp);\n    if (buf) {\n        memcpy(buf, s, len);\n        buf[len] = '\\0';\n    }\n    return buf;\n}\n#define kmemdup_nul ksu_kmemdup_nul\n#endif\n\n#endif", 1),
+              ("BakaSU/kernel/runtime/ksud_integration.c",
+               '    void __user *st_size_ptr;\n    long size, new_size;\n    size_t extra = ksu_rc_len + module_rc_len;\n    size_t len;\n\n    st_size_ptr = statbuf + offsetof(struct stat, st_size);\n    len = sizeof(long);\n\n#if defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_COMPAT_STAT64)\n    if (type) {\n        st_size_ptr = statbuf + offsetof(struct stat64, st_size);\n        len = sizeof(long long);\n    }\n#endif\n\n    if (copy_from_user(&size, st_size_ptr, len)) {\n        pr_info("%s: read statbuf 0x%lx failed \\n", __func__, (unsigned long)st_size_ptr);\n        return;\n    }\n\n    new_size = size + extra;\n    pr_info("%s: adding rc len: %ld -> %ld (static=%zu module=%zu)\\n", __func__, size, new_size, ksu_rc_len,\n            module_rc_len);\n\n    if (!copy_to_user(st_size_ptr, &new_size, len))\n        pr_info("%s: added rc len \\n", __func__);\n    else\n        pr_info("%s: add rc len failed: statbuf 0x%lx \\n", __func__, (unsigned long)st_size_ptr);\n\n    return;',
+               '    void __user *st_size_ptr;\n    size_t extra = ksu_rc_len + module_rc_len;\n\n#if defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_COMPAT_STAT64)\n    if (type) {\n        long long size64, new_size64;\n\n        st_size_ptr = statbuf + offsetof(struct stat64, st_size);\n        if (copy_from_user(&size64, st_size_ptr, sizeof(size64))) {\n            pr_info("%s: read statbuf 0x%lx failed \\n", __func__, (unsigned long)st_size_ptr);\n            return;\n        }\n\n        new_size64 = size64 + extra;\n        pr_info("%s: adding rc len: %lld -> %lld (static=%zu module=%zu)\\n", __func__, size64, new_size64, ksu_rc_len,\n                module_rc_len);\n\n        if (!copy_to_user(st_size_ptr, &new_size64, sizeof(new_size64)))\n            pr_info("%s: added rc len \\n", __func__);\n        else\n            pr_info("%s: add rc len failed: statbuf 0x%lx \\n", __func__, (unsigned long)st_size_ptr);\n\n        return;\n    }\n#endif\n\n    {\n        long size, new_size;\n\n        st_size_ptr = statbuf + offsetof(struct stat, st_size);\n        if (copy_from_user(&size, st_size_ptr, sizeof(size))) {\n            pr_info("%s: read statbuf 0x%lx failed \\n", __func__, (unsigned long)st_size_ptr);\n            return;\n        }\n\n        new_size = size + extra;\n        pr_info("%s: adding rc len: %ld -> %ld (static=%zu module=%zu)\\n", __func__, size, new_size, ksu_rc_len,\n                module_rc_len);\n\n        if (!copy_to_user(st_size_ptr, &new_size, sizeof(new_size)))\n            pr_info("%s: added rc len \\n", __func__);\n        else\n            pr_info("%s: add rc len failed: statbuf 0x%lx \\n", __func__, (unsigned long)st_size_ptr);\n    }\n\n    return;', 1),
+              ("BakaSU/kernel/hook/lsm_hooks.c",
+               "    IF_CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK(                                                                        \\\n        HOOK_ITEM(file_permission, ksu_file_permission, (struct file * file, int mask), (file, mask)))                 \\\n    IF_KSU_COMPAT_NO_POST_EXECVE_HOOK(                                                                                 \\\n        HOOK_ITEM(bprm_committed_creds, ksu_handle_bprm_committed_creds, (struct linux_binprm * bprm), (bprm)))        \\\n    HOOK_ITEM(key_permission, ksu_handle_key_permission, (key_ref_t key_ref, const struct cred *cred, unsigned perm),  \\\n              (key_ref, cred, perm))\n\n#define STRIP_PARENS(...) __VA_ARGS__\n\n#define GENERATE_LSM_HOOK_DEFS(TARGET, HANDLER, ARGS_DECL, ARGS_CALL)                                                  \\\n    static int(*orig_##TARGET) STRIP_PARENS(ARGS_DECL) = NULL;                                                         \\\n                                                                                                                       \\\n    static int hook_##TARGET STRIP_PARENS(ARGS_DECL)                                                                   \\\n    {                                                                                                                  \\\n        HANDLER STRIP_PARENS(ARGS_CALL);                                                                               \\\n        if (orig_##TARGET)                                                                                             \\\n            return orig_##TARGET STRIP_PARENS(ARGS_CALL);                                                              \\\n        return 0;                                                                                                      \\\n    }\n\nLSM_HOOK_LIST(GENERATE_LSM_HOOK_DEFS)",
+               "    IF_CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK(                                                                        \\\n        HOOK_ITEM(file_permission, ksu_file_permission, (struct file * file, int mask), (file, mask)))                 \\\n    HOOK_ITEM(key_permission, ksu_handle_key_permission, (key_ref_t key_ref, const struct cred *cred, unsigned perm),  \\\n              (key_ref, cred, perm))\n\n#define STRIP_PARENS(...) __VA_ARGS__\n\n#define GENERATE_LSM_HOOK_DEFS(TARGET, HANDLER, ARGS_DECL, ARGS_CALL)                                                  \\\n    static int(*orig_##TARGET) STRIP_PARENS(ARGS_DECL) = NULL;                                                         \\\n                                                                                                                       \\\n    static int hook_##TARGET STRIP_PARENS(ARGS_DECL)                                                                   \\\n    {                                                                                                                  \\\n        HANDLER STRIP_PARENS(ARGS_CALL);                                                                               \\\n        if (orig_##TARGET)                                                                                             \\\n            return orig_##TARGET STRIP_PARENS(ARGS_CALL);                                                              \\\n        return 0;                                                                                                      \\\n    }\n\nLSM_HOOK_LIST(GENERATE_LSM_HOOK_DEFS)\n\n#ifdef KSU_COMPAT_NO_POST_EXECVE_HOOK\nstatic void (*orig_bprm_committed_creds)(struct linux_binprm *bprm) = NULL;\n\nstatic void hook_bprm_committed_creds(struct linux_binprm *bprm)\n{\n    ksu_handle_bprm_committed_creds(bprm);\n    if (orig_bprm_committed_creds)\n        orig_bprm_committed_creds(bprm);\n}\n#endif", 1),
+              ("BakaSU/kernel/hook/lsm_hooks.c",
+               "static int ksu_register_lsm_hook(void *data)\n{\n    struct security_operations *ops = (struct security_operations *)selinux_ops_addr;\n\n    LSM_HOOK_LIST(ASSIGN_ORIG_AND_HOOK)\n    return 0;\n}\n#undef ASSIGN_ORIG_AND_HOOK\n\nvoid ksu_unregister_setprocattr_lsm_hook()\n{\n    struct security_operations *ops = (struct security_operations *)selinux_ops_addr;\n\n    if (ksu_orig_setprocattr) {\n        ops->setprocattr = ksu_orig_setprocattr;\n    }\n}\n\nvoid ksu_register_setprocattr_lsm_hook()\n{\n    struct security_operations *ops = (struct security_operations *)selinux_ops_addr;\n\n    ksu_orig_setprocattr = ops->setprocattr;\n    ops->setprocattr = ksu_handle_selinux_setprocattr;\n}\n\nvoid ksu_unregister_setxattr_lsm_hook()\n{\n    struct security_operations *ops = (struct security_operations *)selinux_ops_addr;\n\n    if (ksu_orig_setxattr) {\n        ops->inode_setxattr = ksu_orig_setxattr;\n    }\n}\n\nvoid ksu_register_setxattr_lsm_hook()\n{\n    struct security_operations *ops = (struct security_operations *)selinux_ops_addr;\n\n    ksu_orig_setxattr = ops->inode_setxattr;\n    ops->inode_setxattr = ksu_handle_selinux_inode_setxattr;\n}",
+               "static int ksu_register_lsm_hook(void *data)\n{\n    struct security_operations *ops = (struct security_operations *)selinux_ops_addr;\n\n    LSM_HOOK_LIST(ASSIGN_ORIG_AND_HOOK)\n#ifdef KSU_COMPAT_NO_POST_EXECVE_HOOK\n    orig_bprm_committed_creds = ops->bprm_committed_creds;\n    ops->bprm_committed_creds = hook_bprm_committed_creds;\n#endif\n    return 0;\n}\n#undef ASSIGN_ORIG_AND_HOOK\n\nint ksu_unregister_setprocattr_lsm_hook(void *data)\n{\n    struct security_operations *ops = (struct security_operations *)selinux_ops_addr;\n\n    if (ksu_orig_setprocattr) {\n        ops->setprocattr = ksu_orig_setprocattr;\n    }\n    return 0;\n}\n\nint ksu_register_setprocattr_lsm_hook(void *data)\n{\n    struct security_operations *ops = (struct security_operations *)selinux_ops_addr;\n\n    ksu_orig_setprocattr = ops->setprocattr;\n    ops->setprocattr = ksu_handle_selinux_setprocattr;\n    return 0;\n}\n\nint ksu_unregister_setxattr_lsm_hook(void *data)\n{\n    struct security_operations *ops = (struct security_operations *)selinux_ops_addr;\n\n    if (ksu_orig_setxattr) {\n        ops->inode_setxattr = ksu_orig_setxattr;\n    }\n    return 0;\n}\n\nint ksu_register_setxattr_lsm_hook(void *data)\n{\n    struct security_operations *ops = (struct security_operations *)selinux_ops_addr;\n\n    ksu_orig_setxattr = ops->inode_setxattr;\n    ops->inode_setxattr = ksu_handle_selinux_inode_setxattr;\n    return 0;\n}", 1),
+              ("BakaSU/kernel/feature/selinux_hide/selinux_hide_auto.c",
+               "        struct extended_perms {\n            /* I am a placeholder, I just want to make the compiler happy */   \n        }\n        static void (*legacy_context_struct_compute_av_fn)(struct context *scontext,\n                                                    struct context *tcontext, u16 tclass, struct av_decision *avd) = NULL;\n\n        static void ksu_context_struct_compute_av_fn(struct policydb *policydb, struct context *scontext,\n                                                    struct context *tcontext, u16 tclass, struct av_decision *avd,\n                                                    struct extended_perms *xperms)\n        {\n            if (legacy_security_dump_masked_av_fn) {\n                legacy_security_dump_masked_av_fn(scontext, tcontext, tclass, avd);\n            }\n        }",
+               "        struct extended_perms {\n            /* I am a placeholder, I just want to make the compiler happy */\n        };\n        static void (*legacy_context_struct_compute_av_fn)(struct context *scontext,\n                                                    struct context *tcontext, u16 tclass, struct av_decision *avd) = NULL;\n\n        static void ksu_context_struct_compute_av_fn(struct policydb *policydb, struct context *scontext,\n                                                    struct context *tcontext, u16 tclass, struct av_decision *avd,\n                                                    struct extended_perms *xperms)\n        {\n            if (legacy_context_struct_compute_av_fn) {\n                legacy_context_struct_compute_av_fn(scontext, tcontext, tclass, avd);\n            }\n        }", 1),
+              ("BakaSU/kernel/feature/selinux_hide/selinux_hide_auto.c",
+               "#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 2, 0) && !defined(KSU_COMPAT_HAS_LIST_OF_LSM_HOOKS)\nextern void ksu_unregister_setprocattr_lsm_hook();\nextern void ksu_unregister_setxattr_lsm_hook();\n#endif",
+               "#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 2, 0) && !defined(KSU_COMPAT_HAS_LIST_OF_LSM_HOOKS)\nextern int ksu_unregister_setprocattr_lsm_hook(void *data);\nextern int ksu_unregister_setxattr_lsm_hook(void *data);\n#endif", 1),
+              ("BakaSU/kernel/feature/selinux_hide/selinux_hide_auto.c",
+               "extern void ksu_register_setprocattr_lsm_hook();\nextern void ksu_register_setxattr_lsm_hook();",
+               "extern int ksu_register_setprocattr_lsm_hook(void *data);\nextern int ksu_register_setxattr_lsm_hook(void *data);", 1),
+              ("BakaSU/kernel/sulog/event.h",
+               "#ifndef __KSU_H_SULOG_EVENT\n#define __KSU_H_SULOG_EVENT\n\n#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)",
+               "#ifndef __KSU_H_SULOG_EVENT\n#define __KSU_H_SULOG_EVENT\n\n#include <linux/version.h>\n#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)", 1),
+              ("BakaSU/kernel/selinux/sepolicy.h",
+               "#ifndef __KSU_H_SEPOLICY\n#define __KSU_H_SEPOLICY\n\n#include <linux/types.h>\n",
+               "#ifndef __KSU_H_SEPOLICY\n#define __KSU_H_SEPOLICY\n\n#include <linux/types.h>\n#include <linux/version.h>\n", 1),
+              ("BakaSU/kernel/manager/manager_observer.h",
+               "#ifndef __KSU_H_MANAGER_OBSERVER\n#define __KSU_H_MANAGER_OBSERVER\n\n// 6.8- manual hook, disable manager -> ksu_observer killed",
+               "#ifndef __KSU_H_MANAGER_OBSERVER\n#define __KSU_H_MANAGER_OBSERVER\n\n#include <linux/version.h>\n\n// 6.8- manual hook, disable manager -> ksu_observer killed", 1),
+              ("BakaSU/kernel/tools/code_generation/preinit_runner/preinit_runner.mk",
+               'ifeq ($(wildcard $(KSU_UAPI_INC)/linux/unistd.h),)\nKSU_HEADERS_INSTALL_OUTPUT := $(shell $(MAKE) -s -f $(srctree)/Makefile \\\n\tARCH="$(ARCH)" headers_install \\\n\tINSTALL_HDR_PATH="$(abspath $(objtree))/usr")\nendif',
+               'ifeq ($(wildcard $(KSU_UAPI_INC)/linux/unistd.h),)\nKSU_HEADERS_INSTALL_OUTPUT := $(shell $(MAKE) -s -C $(abspath $(srctree)) \\\n\tO=$(abspath $(objtree)) ARCH="$(ARCH)" headers_install \\\n\tINSTALL_HDR_PATH="$(abspath $(objtree))/usr")\nendif', 1),
+              ("BakaSU/kernel/tools/code_generation/preinit_runner/preinit_runner.mk",
+               "KSU_RUNNER_LDFLAGS := -static -nostdlib -e _start --gc-sections -s \\\n\t-z max-page-size=0x10000 -z noseparate-code\n\n# ld.gold doesn't support option 'noseparate-code', fallback to ld.lld or ld.\nifneq ($(shell $(LD) -z noseparate-code -v 2>/dev/null),)\nKSU_RUNNER_LD := $(LD)\nelse ifneq ($(LLVM),)\nKSU_RUNNER_LD := ld.lld\nelse\nKSU_RUNNER_LD := $(CROSS_COMPILE)ld\nendif",
+               'KSU_RUNNER_LDFLAGS := -static -nostdlib -e _start --gc-sections -s \\\n\t-z max-page-size=0x10000\n\n# ld.gold doesn\'t support option \'noseparate-code\', fallback to ld.lld or ld.\nifneq ($(shell $(LD) -z noseparate-code -v 2>/dev/null),)\nKSU_RUNNER_LD := $(LD)\nelse ifneq ($(LLVM),)\nKSU_RUNNER_LD := ld.lld\nelse\nKSU_RUNNER_LD := $(CROSS_COMPILE)ld\nendif\n\nifeq ($(shell $(KSU_RUNNER_LD) -z noseparate-code -v 2>&1 | grep -qiE "ignored|unknown|unrecognized|error" && echo no || echo yes),yes)\nKSU_RUNNER_LDFLAGS += -z noseparate-code\nendif', 1),
+
+              # --- Wire BakaSU into drivers/ + Manual Hooks (fs/exec.c, fs/open.c, fs/stat.c, kernel/reboot.c) ---
+              ("drivers/Kconfig",
+               'source "drivers/android/Kconfig"\nendmenu\n',
+               'source "drivers/android/Kconfig"\n\nsource "drivers/kernelsu/Kconfig"\nendmenu\n', 1),
+              ("drivers/Makefile",
+               "obj-$(CONFIG_ANDROID)\t\t+= android/\n",
+               "obj-$(CONFIG_ANDROID)\t\t+= android/\nobj-$(CONFIG_KSU)\t\t+= kernelsu/\n", 1),
+              ("fs/exec.c",
+               '#include "internal.h"\n',
+               '#include "internal.h"\n\n#ifdef CONFIG_KSU\nextern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,\n\t\t\t\tvoid *envp, int *flags);\n#endif\n', 1),
+              ("fs/exec.c",
+               "\tif (IS_ERR(filename))\n\t\treturn PTR_ERR(filename);\n",
+               "\tif (IS_ERR(filename))\n\t\treturn PTR_ERR(filename);\n\n#ifdef CONFIG_KSU\n\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n#endif\n", 1),
+              ("fs/open.c",
+               '#include "internal.h"\n',
+               '#include "internal.h"\n\n#ifdef CONFIG_KSU\nextern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode,\n\t\t\t\t int *flags);\n#endif\n', 1),
+              ("fs/open.c",
+               "\tif (mode & ~S_IRWXO)\t/* where's F_OK, X_OK, W_OK, R_OK? */\n\t\treturn -EINVAL;\n",
+               "\tif (mode & ~S_IRWXO)\t/* where's F_OK, X_OK, W_OK, R_OK? */\n\t\treturn -EINVAL;\n\n#ifdef CONFIG_KSU\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif\n", 1),
+              ("fs/stat.c",
+               "#include <asm/unistd.h>\n",
+               "#include <asm/unistd.h>\n\n#ifdef CONFIG_KSU\nextern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);\nextern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);\n#if defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_COMPAT_STAT64)\nextern void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_ptr);\n#endif\n#endif\n", 1),
+              ("fs/stat.c",
+               "\tif ((flag & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT |\n\t\t      AT_EMPTY_PATH)) != 0)\n\t\tgoto out;\n",
+               "\tif ((flag & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT |\n\t\t      AT_EMPTY_PATH)) != 0)\n\t\tgoto out;\n\n#ifdef CONFIG_KSU\n\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n", 1),
+              ("fs/stat.c",
+               "\tif (!error)\n\t\terror = cp_new_stat(&stat, statbuf);\n\n\treturn error;\n",
+               "\tif (!error) {\n\t\terror = cp_new_stat(&stat, statbuf);\n#ifdef CONFIG_KSU\n\t\tksu_handle_newfstat_ret(&fd, &statbuf);\n#endif\n\t}\n\n\treturn error;\n", 1),
+              ("fs/stat.c",
+               "SYSCALL_DEFINE2(fstat64, unsigned long, fd, struct stat64 __user *, statbuf)\n{\n\tstruct kstat stat;\n\tint error = vfs_fstat(fd, &stat);\n\n\tif (!error)\n\t\terror = cp_new_stat64(&stat, statbuf);\n\n\treturn error;\n}\n",
+               "SYSCALL_DEFINE2(fstat64, unsigned long, fd, struct stat64 __user *, statbuf)\n{\n\tstruct kstat stat;\n\tint error = vfs_fstat(fd, &stat);\n\n\tif (!error) {\n\t\terror = cp_new_stat64(&stat, statbuf);\n#ifdef CONFIG_KSU\n#if defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_COMPAT_STAT64)\n\t\tksu_handle_fstat64_ret(&fd, &statbuf);\n#endif\n#endif\n\t}\n\n\treturn error;\n}\n", 1),
+              ("kernel/reboot.c",
+               "#include <linux/uaccess.h>\n",
+               "#include <linux/uaccess.h>\n\n#ifdef CONFIG_KSU\nextern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n#endif\n", 1),
+              ("kernel/reboot.c",
+               "\tchar buffer[256];\n\tint ret = 0;\n",
+               "\tchar buffer[256];\n\tint ret = 0;\n\n#ifdef CONFIG_KSU\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\n", 1),
+          ]
+
+          for path, old, new, expected in patches:
+              p = pathlib.Path(path)
+              txt = p.read_text(encoding="utf-8")
+              cnt = txt.count(old)
+              if path.startswith("BakaSU/") and cnt == 0 and new and txt.count(new) >= expected:
+                  print(f"Skipping already-upstreamed BakaSU compat patch in {path}")
+                  continue
+              assert cnt == expected, f"{path}: expected {expected} matches, got {cnt}"
+              p.write_text(txt.replace(old, new), encoding="utf-8")
+          print(f"All {len(patches)} J2 Prime + BakaSU patches applied cleanly!")
+          PY
           if grep -q '^EXPORT_SYMBOL_GPL(page_mapping);' mm/util.c; then
             sed -i '/^EXPORT_SYMBOL_GPL(page_mapping);$/d' mm/util.c
           fi
@@ -67,37 +452,108 @@ jobs:
             --enable TMPFS \
             --enable TMPFS_POSIX_ACL \
             --enable TMPFS_XATTR \
+            --enable WQ_POWER_EFFICIENT_DEFAULT \
+            --enable KSU \
+            --disable KSU_TRACEPOINT_HOOK \
+            --enable KSU_MANUAL_HOOK \
+            --disable KSU_SUSFS \
+            --enable KSU_MANUAL_HOOK_AUTO_SETUID_HOOK \
+            --enable KSU_MANUAL_HOOK_AUTO_INITRC_HOOK \
+            --enable KSU_MANUAL_HOOK_AUTO_INPUT_HOOK \
+            --enable KSU_MULTI_MANAGER_SUPPORT \
+            --disable KSU_DISABLE_MANAGER \
+            --disable KSU_DISABLE_POLICY \
+            --disable KSU_DEBUG \
+            --disable KSU_TOOLKIT_SUPPORT \
             --disable ANDROID_BINDER_IPC_32BIT \
-            --disable SECURITY_SELINUX_ALWAYS_PERMISSIVE
+            --enable CPU_FREQ_GOV_CONSERVATIVE \
+            --disable DEFAULT_FIOPS \
+            --enable DEFAULT_DEADLINE \
+            --set-str DEFAULT_IOSCHED "deadline" \
+            --set-val LOG_BUF_SHIFT 17 \
+            --disable SECURITY_SELINUX_ALWAYS_PERMISSIVE \
+            --disable DEBUG_INFO \
+            --disable DEBUG_PREEMPT \
+            --disable SCHED_DEBUG \
+            --disable SCHEDSTATS \
+            --disable MTK_SCHED_TRACERS \
+            --disable ENABLE_DEFAULT_TRACERS \
+            --disable CONTEXT_SWITCH_TRACER \
+            --disable MTK_CPU_HOTPLUG_DEBUG_0 \
+            --disable MTK_CPU_HOTPLUG_DEBUG_2 \
+            --disable FAULT_INJECTION \
+            --disable DYNAMIC_DEBUG \
+            --disable IRQ_DOMAIN_DEBUG \
+            --disable SND_VERBOSE_PRINTK \
+            --disable SND_DEBUG \
+            --disable SND_DEBUG_VERBOSE \
+            --disable SND_PCM_XRUN_DEBUG \
+            --disable USB_DEBUG_DETAILED_LOG \
+            --disable SDFAT_DEBUG
 
-      - name: Configure and compile zImage
+      - name: Configure and compile zImage + BakaSU
         working-directory: kernel-src
+        env:
+          JOB_SIZE: ${{ needs.build-manager.outputs.expected_size }}
+          JOB_HASH: ${{ needs.build-manager.outputs.expected_hash }}
+          INPUT_SIZE: ${{ inputs.ksu_expected_size }}
+          INPUT_HASH: ${{ inputs.ksu_expected_hash }}
         run: |
           export ARCH=arm
           export SUBARCH=arm
           export CROSS_COMPILE="${{ runner.temp }}/tc/bin/arm-linux-androidkernel-"
           "${CROSS_COMPILE}gcc" --version
           "${CROSS_COMPILE}ld" --version
+
           make O=out ARCH=arm SUBARCH=arm CROSS_COMPILE="${CROSS_COMPILE}" mt6737t-grandpplte_defconfig
-          grep -E "^CONFIG_(SWAP|ZRAM|BPF|BPF_SYSCALL|CGROUP_FREEZER|MODULES|KPROBES|KRETPROBES|OVERLAY_FS|TMPFS_XATTR|TMPFS_POSIX_ACL)=|BINDER_IPC_32BIT|ALWAYS_PERMISSIVE" out/.config || true
+          grep -E "^CONFIG_(KSU|OVERLAY_FS|KALLSYMS|SWAP|ZRAM|BPF|TMPFS|WQ_POWER_EFFICIENT_DEFAULT)" out/.config || true
           ! grep -q "^CONFIG_ANDROID_BINDER_IPC_32BIT=y" out/.config
           ! grep -q "^CONFIG_SECURITY_SELINUX_ALWAYS_PERMISSIVE=y" out/.config
-          grep -q "^CONFIG_SWAP=y" out/.config
-          grep -q "^CONFIG_ZRAM=y" out/.config
+          ! grep -q "^CONFIG_DEBUG_PREEMPT=y" out/.config
+          ! grep -q "^CONFIG_SCHED_DEBUG=y" out/.config
+          ! grep -q "^CONFIG_MTK_SCHED_TRACERS=y" out/.config
+          grep -q "^CONFIG_DEFAULT_DEADLINE=y" out/.config
+          grep -q "^CONFIG_LOG_BUF_SHIFT=17" out/.config
+          grep -q "^CONFIG_CPU_FREQ_GOV_CONSERVATIVE=y" out/.config
+          grep -q "^CONFIG_KALLSYMS=y" out/.config
+          grep -q "^CONFIG_KALLSYMS_ALL=y" out/.config
           grep -q "^CONFIG_OVERLAY_FS=y" out/.config
-          grep -q "^CONFIG_TMPFS_XATTR=y" out/.config
-          grep -q "^CONFIG_KPROBES=y" out/.config
+          grep -q "^CONFIG_KSU=y" out/.config
+          grep -q "^CONFIG_KSU_MANUAL_HOOK=y" out/.config
+          ! grep -q "^CONFIG_KSU_SUSFS=y" out/.config
+          ! grep -q "^CONFIG_KSU_TRACEPOINT_HOOK=y" out/.config
+          grep -q "^CONFIG_KSU_MULTI_MANAGER_SUPPORT=y" out/.config
+
+          # Pre-install sanitised UAPI headers into out/usr for BakaSU preinit runner
+          make O=out ARCH=arm SUBARCH=arm CROSS_COMPILE="${CROSS_COMPILE}" headers_install INSTALL_HDR_PATH="$(pwd)/out/usr"
+          test -f out/usr/include/linux/unistd.h
+
+          SIG_SIZE="${JOB_SIZE:-$INPUT_SIZE}"
+          SIG_HASH="${JOB_HASH:-$INPUT_HASH}"
+          KSU_MAKE_ARGS=()
+          if [ -n "$SIG_SIZE" ] && [ -n "$SIG_HASH" ]; then
+            echo "Baking custom Manager signature into kernel: size=$SIG_SIZE hash=$SIG_HASH"
+            KSU_MAKE_ARGS+=("KSU_EXPECTED_SIZE=${SIG_SIZE}" "KSU_EXPECTED_HASH=${SIG_HASH}")
+          else
+            echo "No custom signature provided; relying on CONFIG_KSU_MULTI_MANAGER_SUPPORT (BakaSU/KernelSU official APKs)"
+          fi
+
           set -o pipefail
-          make O=out ARCH=arm SUBARCH=arm CROSS_COMPILE="${CROSS_COMPILE}" LOCALVERSION="-j2p-enhanced" HOSTCC="gcc -fcommon" -j"$(nproc)" zImage 2>&1 | tee build.log || {
+          make O=out ARCH=arm SUBARCH=arm CROSS_COMPILE="${CROSS_COMPILE}" \
+            LOCALVERSION="-j2p-v2-bakasu" HOSTCC="gcc -fcommon" \
+            "${KSU_MAKE_ARGS[@]}" \
+            -j"$(nproc)" zImage 2>&1 | tee build.log || {
             echo "=== LAST ERRORS IN build.log ==="
-            grep -nE "error:|undefined reference|multiple definition|No rule to make target|Stop\." build.log | tail -n 40 || tail -n 60 build.log
+            grep -nE "error:|undefined reference|multiple definition|No rule to make target|Stop\." build.log | tail -n 50 || tail -n 80 build.log
             exit 1
           }
+          ! grep -q "preinit disabled" build.log
+          test -f out/drivers/kernelsu/preinit/runner.elf
 
       - name: Upload zImage and .config artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: grandppltedx-enhanced-zImage
+          name: grandppltedx-enhanced-bakasu-zImage
           path: |
             kernel-src/out/arch/arm/boot/zImage
             kernel-src/out/.config
