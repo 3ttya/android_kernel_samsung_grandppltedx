@@ -1466,11 +1466,13 @@ jobs:
           SIZE_HEX_KSUD=$(printf '0x%x' "$SIZE_DEC")
           HASH=$(sha256sum manager-cert.der | awk '{print $1}')
 
-          python3 - <<PY
-          import pathlib, re
+          SIZE_HEX_KSUD="$SIZE_HEX_KSUD" HASH="$HASH" python3 - <<'PY'
+          import os, pathlib, re
+          size_hex_ksud = os.environ["SIZE_HEX_KSUD"]
+          cert_hash = os.environ["HASH"]
           p = pathlib.Path("manager/app/src/main/java/org/bakasu/bakasu/data/shell/KsuCli.kt")
           txt = p.read_text(encoding="utf-8")
-          new_line = f'            .orEmpty() == "size: {SIZE_HEX_KSUD}, hash: {HASH}"'
+          new_line = f'            .orEmpty() == "size: {size_hex_ksud}, hash: {cert_hash}"'
           patched, n = re.subn(
               r'^\s*\.orEmpty\(\)\s*==\s*"size:\s*0x[0-9a-fA-F]+,\s*hash:\s*[0-9a-fA-F]{64}"$',
               new_line,
@@ -1480,7 +1482,7 @@ jobs:
           )
           assert n == 1, f"KsuCli.kt signature line match count={n}"
           p.write_text(patched, encoding="utf-8")
-          print(f"Aligned KsuCli.kt official check to size={SIZE_HEX_KSUD} hash={HASH}")
+          print(f"Aligned KsuCli.kt official check to size={size_hex_ksud} hash={cert_hash}")
           PY
 
           echo "expected_size=$SIZE_HEX_KERN" >> "$GITHUB_OUTPUT"
